@@ -1,6 +1,6 @@
 # URL Album
 
-**Современное продолжение классического URL-Album для Windows 10/11.**
+**Современное продолжение классического URL-Album для Windows 7 SP1, 10 и 11.**
 
 Спасибо вам, AV(T) Lab. Спасибо за URL Album. Мы помним.
 
@@ -27,12 +27,17 @@
 > &nbsp;&nbsp;&nbsp;&nbsp;↓
 > URL Album 2 (Windows 7)
 > &nbsp;&nbsp;&nbsp;&nbsp;↓
-> URL Album (Tauri) — Windows 10 / 11
+> URL Album (Tauri) — Windows 10 / 11 и отдельная сборка для Windows 7 SP1
 
 ## Скачать последнюю версию
 
 **[URL Album для Windows 10/11 (64-bit)](https://github.com/mucronix/url-album-tauri/releases/latest)** — портативная, установка не требуется.
 Требования: WebView2 — обычно уже есть в Windows 10/11. Если при запуске программа сообщает «Could not find the WebView2 Runtime», установите [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (Evergreen Bootstrapper) — бесплатно, около 2 МБ.
+
+**URL Album для Windows 7 SP1 (64-bit)** — отдельная сборка на [той же странице](https://github.com/mucronix/url-album-tauri/releases/latest), архив с `win7` в названии. Обычная сборка на Windows 7 не запускается.
+Требования: обновления Windows KB4490628 и KB4474419 и WebView2 версии 109 — его архив `Microsoft-WebView2-Runtime-109…` лежит рядом со сборкой. Подробности — в файле `ПРОЧТИ-WINDOWS7.txt` внутри архива.
+
+Для 32-битной Windows осталась старая версия — [URL Album 2.0.2](https://github.com/mucronix/url-album-2/releases/latest), она больше не развивается.
 
 ## Почему не браузерные закладки?
 
@@ -115,7 +120,7 @@
 
 ## Технологии
 
-Tauri 2 + Rust + SQLite + Vanilla JS. Портативный exe ~8,9 МБ, без внешних зависимостей (WebView2 — компонент Windows, обычно уже установлен в 10/11).
+Tauri 2 + Rust + SQLite + Vanilla JS. Портативный exe ~8,9 МБ, без внешних зависимостей (WebView2 — компонент Windows, обычно уже установлен в 10/11; для Windows 7 ставится отдельно).
 
 ## Статус
 
