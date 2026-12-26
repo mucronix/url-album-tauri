@@ -37,7 +37,7 @@
 **URL Album для Windows 7 SP1 (64-bit)** — отдельная сборка на [той же странице](https://github.com/mucronix/url-album-tauri/releases/latest), архив с `win7` в названии. Обычная сборка на Windows 7 не запускается.
 Требования: обновления Windows KB4490628 и KB4474419 и WebView2 версии 109 — его архив `Microsoft-WebView2-Runtime-109…` лежит рядом со сборкой. Подробности — в файле `ПРОЧТИ-WINDOWS7.txt` внутри архива.
 
-Для 32-битной Windows осталась старая версия — [URL Album 2.0.2](https://github.com/mucronix/url-album-2/releases/latest), она больше не развивается.
+Для 32-битной Windows осталась старая версия — [URL Album 2.0.2](https://github.com/mucronix/url-album-2/releases/latest), сейчас она не развивается.
 
 ## Почему не браузерные закладки?
 
