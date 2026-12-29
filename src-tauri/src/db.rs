@@ -1283,13 +1283,19 @@ pub fn import_firefox(conn: &Connection, places_path: &str, browser_name: &str) 
     conn.execute("INSERT INTO nodes (parent, kind, title, sort_idx, created) VALUES (NULL,'folder',?1,0, datetime('now', 'localtime'))", params![browser_name])?;
     let db_root = conn.last_insert_rowid();
     let (mut links, mut folders) = (0usize, 0usize);
-    let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    id_map.insert(root_ff_id, db_root);
 
+    // Сверху вниз по дереву, а не по порядку id: папку, перенесённую внутрь
+    // более новой, строки её содержимого опережали бы, и она терялась.
+    let mut children: std::collections::HashMap<i64, Vec<&FfNode>> = std::collections::HashMap::new();
     for node in &ff_nodes {
-        // Содержимое «tags» пропадает само: у него нет родителя в id_map
+        // Содержимое «tags» пропадает само: в очередь попадает только от родителя
         if node.id == root_ff_id || Some(node.id) == tags_ff_id { continue; }
-        let Some(&parent_db) = id_map.get(&node.parent) else { continue };
+        children.entry(node.parent).or_default().push(node);
+    }
+    let mut queue: std::collections::VecDeque<(&FfNode, i64)> = std::collections::VecDeque::new();
+    queue.extend(children.remove(&root_ff_id).into_iter().flatten().map(|n| (n, db_root)));
+
+    while let Some((node, parent_db)) = queue.pop_front() {
         match node.bk_type {
             2 => {
                 let untitled = t!("folder.bookmarks");
@@ -1297,7 +1303,8 @@ pub fn import_firefox(conn: &Connection, places_path: &str, browser_name: &str) 
                 conn.execute("INSERT INTO nodes (parent, kind, title, sort_idx, created) VALUES (?1,'folder',?2,?3,
                      COALESCE(datetime(?4, 'unixepoch', 'localtime'), datetime('now', 'localtime')))",
                     params![parent_db, title, node.pos, firefox_date(node.added)])?;
-                id_map.insert(node.id, conn.last_insert_rowid());
+                let id = conn.last_insert_rowid();
+                queue.extend(children.remove(&node.id).into_iter().flatten().map(|n| (n, id)));
                 folders += 1;
             }
             1 => {
@@ -1415,10 +1422,22 @@ pub fn collect_urls(conn: &Connection) -> Result<std::collections::HashSet<Strin
 /// Узлы источника В ПОРЯДКЕ ПОЛЬЗОВАТЕЛЯ: `ORDER BY sort_idx, id`, как в
 /// `get_subtree`. Раньше стояло `ORDER BY id` — порядок создания, — и ручная
 /// сортировка источника при импорте терялась целиком.
+///
+/// Без корзины: берётся то, до чего можно дойти от корня по живым узлам. Одной
+/// отметки `deleted` мало — внутри удалённой папки бывают неотмеченные ссылки.
+/// Источник открыт только на чтение; в базе старой версии колонки может не быть.
 pub fn read_src_nodes(src: &Connection) -> Result<Vec<SrcNode>> {
-    let mut stmt = src.prepare(
-        "SELECT id, parent, kind, title, url, note, favicon, created FROM nodes ORDER BY sort_idx, id"
-    )?;
+    let has_trash = src.prepare("SELECT deleted FROM nodes LIMIT 0").is_ok();
+    let live = if has_trash { "COALESCE(n.deleted, 0) = 0" } else { "1" };
+    let mut stmt = src.prepare(&format!(
+        "WITH RECURSIVE live(id) AS (
+             SELECT n.id FROM nodes n WHERE n.parent IS NULL AND {live}
+             UNION
+             SELECT n.id FROM nodes n JOIN live l ON n.parent = l.id WHERE {live}
+         )
+         SELECT id, parent, kind, title, url, note, favicon, created
+         FROM nodes WHERE id IN (SELECT id FROM live) ORDER BY sort_idx, id"
+    ))?;
     let result: Result<Vec<SrcNode>> = stmt.query_map([], |r| Ok(SrcNode {
         id:     r.get(0)?,
         parent: r.get(1)?,
@@ -3066,6 +3085,60 @@ mod tests {
         assert_eq!(ids("мир", false, false, true), vec![a]);
         assert!(ids("мир", true, true, false).is_empty());
         assert_eq!(ids("0%", true, true, true), vec![pct], "знак % — просто знак");
+    }
+
+
+    /// Старую папку перенесли внутрь новой: id родителя больше, чем у неё самой.
+    #[test]
+    fn firefox_old_folder_inside_newer_is_kept() {
+        let p = std::env::temp_dir().join(format!("ua_ff_moved_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        Connection::open(&p).unwrap().execute_batch("CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+            CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, parent INTEGER, type INTEGER,
+                title TEXT, fk INTEGER, position INTEGER, dateAdded INTEGER, guid TEXT);
+            INSERT INTO moz_places VALUES (10, 'https://a.example/'), (11, 'https://b.example/');
+            INSERT INTO moz_bookmarks VALUES (1, 0, 2, '', NULL, 0, NULL, 'root________'),
+                (2, 1, 2, 'menu', NULL, 0, NULL, 'menu________'), (4, 1, 2, 'tags', NULL, 1, NULL, 'tags________'),
+                (7, 20, 2, 'Старая', NULL, 1, NULL, 'a'), (8, 7, 1, 'A', 10, 0, NULL, 'b'),
+                (9, 20, 1, 'B', 11, 0, NULL, 'c'), (20, 30, 2, 'Новая', NULL, 0, NULL, 'd'),
+                (30, 2, 2, 'Новейшая', NULL, 0, NULL, 'e'), (31, 4, 2, 'метка', NULL, 0, NULL, 'f'),
+                (32, 31, 1, NULL, 10, 0, NULL, 'g');").unwrap();
+        let c = mem();
+        let res = import_firefox(&c, p.to_str().unwrap(), "Firefox");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(paths(&c), vec![" | Firefox | папка", "Firefox | menu | папка", "Firefox/menu | Новейшая | папка",
+            "Firefox/menu/Новейшая | Новая | папка", "Firefox/menu/Новейшая/Новая | B | https://b.example/",
+            "Firefox/menu/Новейшая/Новая | Старая | папка", "Firefox/menu/Новейшая/Новая/Старая | A | https://a.example/"]);
+        assert_eq!(res.unwrap(), (2, 4));
+    }
+
+    /// Корзина источника не приходит и в число новых не входит: ни удалённая
+    /// ссылка, ни папка с содержимым, ни остатки старых удалений.
+    #[test]
+    fn import_db_skips_source_trash() {
+        let src = mem();
+        let f = folder(&src, None, "Живая", 0);
+        link(&src, Some(f), "a", "https://a.example/", 0);
+        let gone = link(&src, None, "x", "https://x.example/", 1);
+        let gone_f = folder(&src, None, "Удалённая", 2);
+        let inner = link(&src, Some(gone_f), "y", "https://y.example/", 0);
+        link(&src, Some(gone_f), "z", "https://z.example/", 1);   // содержимое осталось «живым»
+        link(&src, Some(9999), "w", "https://w.example/", 0);     // родителя в базе нет
+        src.execute("UPDATE nodes SET deleted = 1 WHERE id IN (?1, ?2, ?3)", params![gone, gone_f, inner]).unwrap();
+        src.execute("UPDATE nodes SET deleted = NULL WHERE id = ?1", [f]).unwrap();
+        let nodes = read_src_nodes(&src).unwrap();
+        let dest = mem();
+        let urls = collect_urls(&dest).unwrap();
+        let a = analyze_import_db(&nodes, &urls, String::new());
+        assert_eq!((a.total_bookmarks, a.new_count, a.total_folders), (1, 1, 1));
+        assert_eq!(execute_import_from_nodes(&dest, &nodes, None, &urls).unwrap(), 1);
+        assert_eq!(paths(&dest), vec![" | Живая | папка", "Живая | a | https://a.example/"]);
+        // База старой версии, ещё без колонки корзины, открывается только на чтение.
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch("CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent INTEGER, kind TEXT, title TEXT, url TEXT,
+            thumb TEXT, note TEXT, created TEXT, visited TEXT, sort_idx INTEGER, favicon TEXT);
+            INSERT INTO nodes (id, kind, title, url) VALUES (1, 'bookmark', 'a', 'https://a.example/');").unwrap();
+        assert_eq!(read_src_nodes(&old).unwrap().len(), 1);
     }
 
 }
