@@ -1768,6 +1768,8 @@ function decrementFolderBadge(parentId) {
 }
 
 function deleteBookmark(node) {
+  // Выделенная в списке папка: Del и пункты меню — со всем содержимым, как из дерева
+  if (node.kind === 'folder') { deleteFolder(node); return; }
   deleteConfirm(t('confirm.delete_link', { title: node.title }), async () => {
     // Capture next item BEFORE DOM changes
     const nextEl = findNextAfterDelete(node.id);
@@ -2441,7 +2443,7 @@ function showContextMenu(e, node) {
   ctxMenuEl.appendChild(ctxSep());
 
   ctxMenuEl.appendChild(
-    ctxItem("image",   t('ctx.link.open_thumb'),  "F12",
+    ctxItem("image",   t('ctx.link.open_thumb'),  "",
       // Отказ теперь настоящий (ShellExecuteW), и его надо показать: без catch
       // это молчаливый unhandled rejection — файл удалён, а в ответ ничего.
       () => invoke("open_file", { path: thumbFilePath(node.thumb) })
@@ -3013,7 +3015,7 @@ const MENU_DATA = [
     id: 'links', label: t('menu.links'),
     items: [
       { label: t('menu.links.new'),                   icon: 'new',      action: 'new-link'                },
-      { label: t('menu.links.edit'),                  icon: 'edit',     shortcut: 'F2',  action: 'properties' },
+      { label: t('menu.links.edit'),                  icon: 'edit',     shortcut: 'F4',  action: 'properties' },
       { label: t('menu.links.delete'),                 icon: 'trash',    shortcut: 'Del', action: 'delete-link' },
       '---',
       { label: t('menu.links.open'),                        icon: 'open',     shortcut: 'Enter', action: 'open-link' },
@@ -4030,7 +4032,7 @@ function handleMenuAction(action) {
         .catch(e => console.error('create_new_db:', e));
       break;
     case 'clear-db':
-      deleteConfirm(t('confirm.clear_db'), async () => {
+      showConfirm(t('confirm.clear_db'), async () => {
         await flushNoteEdit();
         // Рисунки стирает сама clear_db, после успешной очистки.
         try { await invoke('clear_db'); }
@@ -4109,26 +4111,39 @@ function handleMenuAction(action) {
   }
 }
 
+/// Буква сочетания с Ctrl, строчная латинская, или ''. Латинская раскладка — по
+/// букве, как и была (Caps Lock не важен); нелатинская (русская, украинская) — по
+/// клавише. Alt исключён: Ctrl+Alt — это AltGr, набор символа.
+function ctrlLetter(e) {
+  if (!e.ctrlKey) return '';
+  if (/^[a-z]$/i.test(e.key)) return e.key.toLowerCase();
+  if (e.altKey || !/^(?!\p{Script=Latin})\p{L}$/u.test(e.key)) return '';
+  return /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase() ?? '';
+}
+
 document.addEventListener('keydown', e => {
   const _editing = e.target.matches('input,textarea,select') || e.target.isContentEditable;
+  const letter = ctrlLetter(e);
   if (e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyV' && appSettings.logEnabled) {
     e.preventDefault(); runVerifyState(); return;
   }
   if (e.altKey && e.key === 'ArrowLeft'  && !_editing) { e.preventDefault(); goBack();    return; }
   if (e.altKey && e.key === 'ArrowRight' && !_editing) { e.preventDefault(); goForward(); return; }
   if (e.altKey && e.key === 'ArrowUp'    && !_editing) { e.preventDefault(); goUp();      return; }
-  if (e.ctrlKey && e.key === 'f') {
+  if (letter === 'f' && !e.shiftKey) {
     e.preventDefault(); handleMenuAction('find'); return;
   }
-  if (e.ctrlKey && e.shiftKey && e.key === 'N') {
+  if (letter === 'n' && e.shiftKey) {
     e.preventDefault(); handleMenuAction('new-link'); return;
   }
-  if (e.ctrlKey && !e.shiftKey && e.key === 'n') {
+  if (letter === 'n' && !e.shiftKey) {
     e.preventDefault(); handleMenuAction('new-folder'); return;
   }
 
-  // Ctrl+C — copy URL of selected card or active bookmark
-  if (e.ctrlKey && e.key === 'c' && !window.getSelection()?.toString()) {
+  // Ctrl+C — copy URL of selected card or active bookmark. Выделен текст (и в
+  // поле ввода) — копирует его сам браузер.
+  const _fieldSel = _editing && e.target.selectionStart !== e.target.selectionEnd;
+  if (letter === 'c' && !e.shiftKey && !_fieldSel && !window.getSelection()?.toString()) {
     const selected = gridEl.querySelector(".card.selected");
     const url = selected?.dataset.url || ctxTarget?.url || activeBookmarkNode?.url;
     if (url) { e.preventDefault(); navigator.clipboard.writeText(url).catch(() => {}); }

@@ -4,6 +4,7 @@
 mod i18n;
 #[cfg(test)]
 mod i18n_audit;
+mod choice_dialog;
 mod clipboard;
 mod db;
 mod importer;
@@ -112,6 +113,10 @@ fn set_folder_opener(state: tauri::State<AppState>, id: i64, opener: Option<Stri
 #[tauri::command]
 fn delete_folder(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    delete_folder_in(&conn, id)
+}
+
+fn delete_folder_in(conn: &Connection, id: i64) -> Result<(), String> {
     // Оба шага обязаны быть атомарными: отказ между ними пометил бы содержимое
     // удалённым, оставив саму папку в дереве — визуально пустая папка, и
     // содержимого нет даже в корзине.
@@ -1276,6 +1281,14 @@ async fn refresh_thumb(
 #[tauri::command]
 fn delete_node(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    delete_node_in(&conn, id)
+}
+
+/// Папка удаляется только с содержимым: иначе потомки остаются живыми, и после
+/// очистки корзины их родителя в базе нет — не видны, но поиск их находит.
+fn delete_node_in(conn: &Connection, id: i64) -> Result<(), String> {
+    let kind: Option<String> = conn.query_row("SELECT kind FROM nodes WHERE id=?1", [id], |r| r.get(0)).ok();
+    if kind.as_deref() == Some("folder") { return delete_folder_in(conn, id); }
     conn.execute(
         "UPDATE nodes SET deleted=1, deleted_parent=parent, parent=NULL WHERE id=?1",
         rusqlite::params![id],
@@ -1547,7 +1560,18 @@ fn open_startup_db(path: &std::path::Path) -> Result<Connection, i18n::Msg> {
         db::init(&conn).map_err(|e| e.to_string())
     }
     .map_err(plain)?;
+    rescue_orphans(&conn);
     Ok(conn)
+}
+
+/// Остатки прежних удалений — в корзину (`db::orphans_to_trash`). Отказ
+/// открытию базы не мешает.
+fn rescue_orphans(conn: &Connection) {
+    match db::orphans_to_trash(conn) {
+        Ok(0)  => {}
+        Ok(n)  => logger::log(&format!("остатки прежних удалений перенесены в корзину: {n}")),
+        Err(e) => logger::log(&format!("остатки прежних удалений не перенесены: {e}")),
+    }
 }
 
 /// Create a new empty database at a user-chosen path, then open it.
@@ -1633,9 +1657,59 @@ fn save_last_db(path: &std::path::Path) {
     }
 }
 
-fn load_last_db() -> Option<std::path::PathBuf> {
+fn last_db_record() -> Option<std::path::PathBuf> {
     let content = std::fs::read_to_string(last_db_file()?).ok()?;
-    resolve_portable(&content, &program_dir()?).filter(|p| p.exists())
+    resolve_portable(&content, &program_dir()?)
+}
+
+/// Ответ на вопрос «базы из last_db.txt нет на месте».
+enum MissingDb { Retry, Pick(std::path::PathBuf), Program, Exit }
+
+/// Какую базу открыть при запуске. Записи о прежней нет — album.db рядом с
+/// программой. Запись есть, а файла нет (отключён диск, сменилась буква) —
+/// решает человек: молча открытая album.db выглядела бы как пропажа ссылок.
+/// `None` — выйти.
+fn choose_startup_db(record: Option<std::path::PathBuf>, exe_dir: &std::path::Path,
+                     ask: &mut dyn FnMut(&std::path::Path) -> MissingDb) -> Option<std::path::PathBuf> {
+    let own = exe_dir.join("album.db");
+    let Some(path) = record else { return Some(own) };
+    while !path.exists() {
+        match ask(&path) {
+            MissingDb::Retry   => {}
+            MissingDb::Pick(p) => return Some(p),
+            MissingDb::Program => return Some(own),
+            MissingDb::Exit    => return None,
+        }
+    }
+    Some(path)
+}
+
+/// Вопрос о пропавшей базе — системным окном: окна программы ещё нет.
+fn ask_missing_db(path: &std::path::Path, exe_dir: &std::path::Path) -> MissingDb {
+    let program = if exe_dir.join("album.db").exists() { t!("missing_db.program") } else { t!("missing_db.program_new") };
+    let options = [t!("missing_db.retry"), t!("missing_db.pick"), program, t!("missing_db.exit")];
+    let text = t!("missing_db.text", path = path.display());
+    loop {
+        match choice_dialog::choose("URL Album", &t!("missing_db.title"), &text, &options) {
+            Ok(Some(0)) => return MissingDb::Retry,
+            Ok(Some(1)) => {
+                let picked = rfd::FileDialog::new()
+                    .set_title(t!("rfd.open_db"))
+                    .add_filter(t!("rfd.filter.app_db"), &["db"])
+                    .set_directory(exe_dir)
+                    .pick_file();
+                if let Some(p) = picked { return MissingDb::Pick(p); }
+            }
+            Ok(Some(2)) => return MissingDb::Program,
+            Ok(_) => return MissingDb::Exit,
+            Err(e) => {
+                logger::log(&format!("окно выбора базы не показано: {e}"));
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error)
+                    .set_title("URL Album").set_description(&text).show();
+                return MissingDb::Exit;
+            }
+        }
+    }
 }
 
 fn recent_dbs_file() -> Option<std::path::PathBuf> {
@@ -1660,6 +1734,7 @@ fn switch_db(state: tauri::State<'_, AppState>, new_path: std::path::PathBuf) ->
 
     let new_conn = Connection::open(&new_path).map_err(|e| e.to_string())?;
     db::init(&new_conn).map_err(|e| e.to_string())?;
+    rescue_orphans(&new_conn);
     migrate_thumb_to_filename(&new_conn, &new_path.parent().unwrap_or(&new_path).join("Data"));
     *db_guard = new_conn;
 
@@ -2584,7 +2659,10 @@ fn place_main_window(app: &tauri::AppHandle) {
         let saved = window_state::saved_from_settings(&read_settings_raw());
         let (rect, maximized) = window_state::placement(saved, &all, &primary);
         if window_state::apply(h.0 as isize, rect, off) {
-            if maximized { window_state::show_maximized(h.0 as isize); } else { win.show().ok(); }
+            // show() нужен и развёрнутому: без него tao считает окно скрытым, и
+            // hide() («Свернуть в трей») ничего не делает.
+            if maximized { window_state::show_maximized(h.0 as isize); }
+            win.show().ok();
             remember_placement(h.0 as isize, app);
             return;
         }
@@ -3848,13 +3926,15 @@ fn run_http_server(handle: tauri::AppHandle, token: String, port: u16) {
             .map(|m| m.clone())
             .unwrap_or_else(|_| "quick".to_string());
         if add_mode == "dialog" {
-            respond_json(req, 200, r#"{"status":"ok"}"#, cors);
+            // Свой код: ссылка ещё не сохранена, «Добавлено» расширению писать рано.
+            respond_json(req, 200, r#"{"status":"dialog"}"#, cors);
             handle.emit("extension-add-request", serde_json::json!({
                 "url":       url,
                 "title":     title,
                 "folder_id": v["folder_id"].as_i64()
             })).ok();
             if let Some(win) = handle.get_webview_window("main") {
+                win.show().ok();   // окно могло быть спрятано в трей
                 win.unminimize().ok();
                 win.set_focus().ok();
             }
@@ -4127,9 +4207,16 @@ fn main() {
             let token = load_or_init_token(&exe_dir);
             println!("[URL Album] extension token: {token}");
 
-            // Resume last session if the file still exists, else fall back to album.db.
-            let db_path = load_last_db()
-                .unwrap_or_else(|| exe_dir.join("album.db"));
+            // База прошлого запуска; её нет на месте — вопрос человеку. Выход
+            // отсюда last_db.txt не меняет: в следующий раз вопрос повторится.
+            let last_db = last_db_record();
+            let ask = &mut |p: &std::path::Path| {
+                logger::log(&format!("базы нет на месте: {}", p.display()));
+                ask_missing_db(p, &exe_dir)
+            };
+            let Some(db_path) = choose_startup_db(last_db.clone(), &exe_dir, ask) else {
+                std::process::exit(0);
+            };
 
             // Отказ здесь = окна не будет вообще. Раньше причина не сохранялась
             // нигде: повреждённая база, носитель только для чтения, файл занят —
@@ -4149,6 +4236,10 @@ fn main() {
                 }
             };
             migrate_thumb_to_filename(&conn, &db_path.parent().unwrap_or(&db_path).join("Data"));
+
+            // Вместо пропавшей базы выбрана другая: прежняя остаётся в «Последних
+            // базах» — появится там, как только файл снова будет на месте.
+            if let Some(old) = last_db.filter(|p| *p != db_path) { save_recent_db(&old); }
 
             // Persist the resolved path so the next startup knows what was open.
             save_last_db(&db_path);
@@ -4960,5 +5051,102 @@ mod tests {
     fn startup_error_names_file_and_reason() {
         let text = startup_error_text(std::path::Path::new(r"D:\Базы\мои.db"), "причина-такая-то");
         assert!(text.contains(r"D:\Базы\мои.db") && text.contains("причина-такая-то"), "{text:?}");
+    }
+
+    // ── Часть 2 (2.3.6) ──────────────────────────────────────────────────────
+
+    /// База из last_db.txt на месте — без вопросов; записи нет — album.db
+    /// рядом с программой. Сторож: на коде до правки зелёный.
+    #[test]
+    fn startup_db_found_no_question() {
+        let (dir, path) = data_test_db("choose_ok", "мои.db");
+        let mut ask = |p: &std::path::Path| -> MissingDb { panic!("лишний вопрос про {}", p.display()) };
+        assert_eq!(choose_startup_db(Some(path.clone()), &dir, &mut ask), Some(path));
+        assert_eq!(choose_startup_db(None, &dir, &mut ask), Some(dir.join("album.db")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Базы нет на месте: вопрос с её путём, и только ответ решает, что
+    /// открыть. «Повторить» спрашивает снова, пока файл не появится.
+    #[test]
+    fn startup_db_missing_asks() {
+        let (dir, own) = data_test_db("choose_missing", "album.db");
+        let gone = dir.join("флешка").join("мои.db");
+
+        let mut asked = Vec::new();
+        let got = choose_startup_db(Some(gone.clone()), &dir, &mut |p| { asked.push(p.to_path_buf()); MissingDb::Exit });
+        assert_eq!(asked, vec![gone.clone()], "один вопрос, с путём пропавшей базы");
+        assert_eq!(got, None, "выйти — ничего не открывать");
+
+        assert_eq!(choose_startup_db(Some(gone.clone()), &dir, &mut |_| MissingDb::Program), Some(own.clone()));
+        let other = dir.join("другая.db");
+        assert_eq!(choose_startup_db(Some(gone.clone()), &dir, &mut |_| MissingDb::Pick(other.clone())), Some(other));
+
+        let mut n = 0;
+        let got = choose_startup_db(Some(gone.clone()), &dir, &mut |p| {
+            n += 1;
+            if n == 3 {   // флешку вставили
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::copy(&own, p).unwrap();
+            }
+            MissingDb::Retry
+        });
+        assert_eq!((got, n), (Some(gone), 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Удаление папки той же командой, что и ссылки, уносит в корзину всё
+    /// содержимое; очистка корзины не оставляет в базе остатков.
+    #[test]
+    fn delete_node_on_folder_takes_contents() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        let a = db::insert_folder(&conn, None, "A").unwrap();
+        let b = db::insert_folder(&conn, Some(a), "B").unwrap();
+        let deep = db::insert_bookmark(&conn, Some(b), "x", "https://example.com", None).unwrap();
+        let stay = db::insert_bookmark(&conn, None, "y", "https://example.org", None).unwrap();
+        delete_node_in(&conn, a).unwrap();
+        let live: Vec<i64> = db::get_tree(&conn).unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(live, vec![stay], "живых потомков у удалённой папки не остаётся");
+        let trash = db::get_trash(&conn).unwrap();
+        let parent = |id: i64| trash.iter().find(|n| n.id == id).map(|n| n.parent);
+        assert_eq!((parent(a), parent(b), parent(deep)), (Some(None), Some(Some(a)), Some(Some(b))));
+        // Ссылка — как прежде.
+        delete_node_in(&conn, stay).unwrap();
+        assert!(db::get_tree(&conn).unwrap().is_empty());
+    }
+
+    /// Окна и расширения — сторожа по исходникам; живьём проверяется отдельно.
+    #[test]
+    fn clear_db_always_confirms() {
+        let js = include_str!("../../ui/app.js");
+        assert!(js.contains("showConfirm(t('confirm.clear_db')"), "вопрос не зависит от «Подтверждать удаление»");
+    }
+
+    #[test]
+    fn link_menu_hints_match_keys() {
+        let js = include_str!("../../ui/app.js");
+        let line = |key: &str| js.lines().find(|l| l.contains(&format!("t('{key}')"))).unwrap().to_string();
+        assert!(line("menu.links.edit").contains("shortcut: 'F4'"), "{}", line("menu.links.edit"));
+        assert!(!line("ctx.link.open_thumb").contains("F12"), "{}", line("ctx.link.open_thumb"));
+    }
+
+    /// Буквенные сочетания — через ctrlLetter (раскладка, Caps Lock), не по e.key.
+    #[test]
+    fn letter_shortcuts_ignore_layout() {
+        let js = include_str!("../../ui/app.js");
+        for c in ['f', 'n', 'N', 'c'] {
+            assert!(!js.contains(&format!("e.ctrlKey && e.key === '{c}'")), "сравнение по букве: {c}");
+            assert!(!js.contains(&format!("e.shiftKey && e.key === '{c}'")), "сравнение по букве: {c}");
+        }
+    }
+
+    /// Режим «диалог»: ответ расширению — свой код, popup.js его знает.
+    #[test]
+    fn extension_dialog_reply_known_to_popup() {
+        let popup = include_str!("../../extension/popup.js");
+        let main = include_str!("main.rs");
+        assert!(popup.contains("res.status === 'dialog'") && popup.contains("getMessage('st_dialog')"));
+        assert!(main.split("#[cfg(test)]\nmod tests").next().unwrap().contains(r#"{"status":"dialog"}"#));
     }
 }

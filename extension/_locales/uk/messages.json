@@ -44,6 +44,9 @@
   "st_exists_root": {
     "message": "Уже є в корені"
   },
+  "st_dialog": {
+    "message": "Перевірте й збережіть у програмі"
+  },
   "st_added": {
     "message": "Додано ✓"
   }

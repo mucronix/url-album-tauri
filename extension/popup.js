@@ -186,6 +186,9 @@ async function init() {
         if (res.status === 'exists') {
           setStatus(res.folder ? chrome.i18n.getMessage('st_exists_in', [res.folder])
                                : chrome.i18n.getMessage('st_exists_root'));
+        } else if (res.status === 'dialog') {
+          // Программа открыла окно «Новая ссылка»: сохранит (или нет) человек.
+          setStatus(chrome.i18n.getMessage('st_dialog'));
         } else {
           setStatus(chrome.i18n.getMessage('st_added'), 'ok');
         }

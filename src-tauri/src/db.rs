@@ -88,6 +88,35 @@ pub fn init(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Узлы, чьего родителя в базе больше нет, вместе с содержимым — в корзину:
+/// их оставляло прежнее удаление папки клавишей Del после очистки корзины.
+/// Родитель, лежащий в корзине, в базе есть — такие узлы не трогаются.
+/// Возвращает число перенесённых; нечего переносить — базу не пишет.
+pub fn orphans_to_trash(conn: &Connection) -> Result<usize> {
+    let roots: Vec<i64> = conn.prepare(
+        "SELECT id FROM nodes n WHERE parent IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM nodes p WHERE p.id = n.parent)")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_>>()?;
+    if roots.is_empty() { return Ok(0); }
+    let roots = roots.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    conn.execute_batch("BEGIN")?;
+    let res = conn.execute(&format!(
+        "WITH RECURSIVE sub(id) AS (
+             SELECT id FROM nodes WHERE id IN ({roots})
+             UNION
+             SELECT n.id FROM nodes n JOIN sub s ON n.parent = s.id
+         )
+         UPDATE nodes SET deleted = 1 WHERE id IN (SELECT id FROM sub) AND COALESCE(deleted, 0) = 0"), [])
+        .and_then(|n| conn.execute(&format!(
+            "UPDATE nodes SET deleted = 1, deleted_parent = NULL, parent = NULL WHERE id IN ({roots})"), [])
+            .map(|_| n));
+    match res {
+        Ok(n)  => { conn.execute_batch("COMMIT")?; Ok(n) }
+        Err(e) => { conn.execute_batch("ROLLBACK").ok(); Err(e) }
+    }
+}
+
 /// Значение `role` у служебной папки.
 pub const ROLE_INBOX: &str = "inbox";
 
@@ -2664,5 +2693,48 @@ mod tests {
         assert_eq!(row(a), (Some(format!("{a}.png")), None));
         assert_eq!(row(b), (Some("old.png".into()), Some("251208143005".into())));
         assert_eq!(set_thumb(&c, 9999, "x.png").unwrap(), 0);
+    }
+
+    /// Остатки удалений: родителя в базе нет. Уходят в корзину с содержимым;
+    /// папка, ещё лежащая в корзине, и её содержимое не меняются.
+    #[test]
+    fn orphans_go_to_trash() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let live = folder(&c, None, "Живая", 0);
+        let l_live = link(&c, Some(live), "Л", "https://live.example", 0);
+        // Удалена прежним Del: сама в корзине, содержимое живое.
+        let trashed = folder(&c, None, "В корзине", 1);
+        let l_trashed = link(&c, Some(trashed), "Т", "https://t.example", 0);
+        c.execute("UPDATE nodes SET deleted = 1, deleted_parent = parent, parent = NULL WHERE id = ?1", params![trashed]).unwrap();
+        // Папка удалена прежним Del, корзина очищена: 9999 в базе нет.
+        let lost = folder(&c, Some(9999), "Остаток", 0);
+        let l_lost = link(&c, Some(lost), "О1", "https://o1.example", 0);
+        let l_lost2 = link(&c, Some(9999), "О2", "https://o2.example", 1);
+        let dump = |ids: &[i64]| -> Vec<(i64, Option<i64>, i64, Option<i64>)> {
+            ids.iter().map(|id| c.query_row(
+                "SELECT id, parent, COALESCE(deleted, 0), deleted_parent FROM nodes WHERE id = ?1", [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()).collect()
+        };
+        let kept = [live, l_live, trashed, l_trashed];
+        let before = dump(&kept);
+
+        assert_eq!(orphans_to_trash(&c).unwrap(), 3, "остаток-папка с ссылкой и отдельная ссылка");
+        assert_eq!(dump(&[lost, l_lost, l_lost2]),
+            vec![(lost, None, 1, None), (l_lost, Some(lost), 1, None), (l_lost2, None, 1, None)]);
+        assert_eq!(dump(&kept), before, "остальное не тронуто");
+        assert_eq!(orphans_to_trash(&c).unwrap(), 0, "повторно — нечего");
+        assert_eq!(get_trash(&c).unwrap().iter().filter(|n| n.id == lost).map(|n| n.count).collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// Кольцо из папок — не остаток: родители на месте, обход не зависает.
+    #[test]
+    fn orphans_skip_cycles() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let a = folder(&c, None, "A", 0);
+        let b = folder(&c, Some(a), "B", 0);
+        c.execute("UPDATE nodes SET parent = ?1 WHERE id = ?2", params![b, a]).unwrap();
+        assert_eq!(orphans_to_trash(&c).unwrap(), 0);
     }
 }

@@ -44,6 +44,9 @@
   "st_exists_root": {
     "message": "Уже есть в корне"
   },
+  "st_dialog": {
+    "message": "Проверьте и сохраните в программе"
+  },
   "st_added": {
     "message": "Добавлено ✓"
   }
