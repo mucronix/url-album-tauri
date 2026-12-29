@@ -1340,6 +1340,30 @@ fn is_non_http_scheme(url: &str) -> bool {
     false
 }
 
+/// Адрес для сравнения: без части после `#` и косой черты в конце пути, русские
+/// буквы — в той записи, в какой их отправляет браузер (`%D0…`, `xn--…`).
+fn address_key(url: &str) -> Option<String> {
+    let mut u = reqwest::Url::parse(url).ok()?;
+    u.set_fragment(None);
+    let path = u.path().trim_end_matches('/').to_string();
+    let query = u.query().map(|q| format!("?{q}")).unwrap_or_default();
+    // `%d0` и `%D0` — одно и то же
+    let mut tail = format!("{path}{query}").into_bytes();
+    for i in 0..tail.len().saturating_sub(2) {
+        if tail[i] == b'%' { tail[i + 1..i + 3].make_ascii_uppercase(); }
+    }
+    let host = u.host_str().unwrap_or("");
+    Some(format!("{}://{}:{}@{host}:{:?}{}", u.scheme(), u.username(), u.password().unwrap_or(""),
+                 u.port_or_known_default(), String::from_utf8(tail).ok()?))
+}
+
+/// Куда привела переадресация. `None` — адрес тот же по сути или страница
+/// ответила ошибкой: тогда это «Ошибка», а не «Redirect».
+fn redirect_of(asked: &str, got: &str, status: u16) -> Option<String> {
+    let same = asked == got || address_key(asked).is_some_and(|a| Some(a) == address_key(got));
+    (status < 400 && !same).then(|| got.to_string())
+}
+
 #[tauri::command]
 async fn check_url(url: String) -> UrlCheckResult {
     if is_non_http_scheme(&url) {
@@ -1376,7 +1400,7 @@ async fn check_url(url: String) -> UrlCheckResult {
             }
             UrlCheckResult {
                 ok: status < 400, timed_out: false,
-                redirect: (final_url != url).then_some(final_url),
+                redirect: redirect_of(&url, &final_url, status),
                 err: None, url, status, ms, skipped: false,
             }
         }
@@ -1917,30 +1941,60 @@ fn sort_folder(
     Ok(ids)
 }
 
-/// `false` — окно закрыли без выбора.
+/// Текстовый файл для импорта: только UTF-8, BOM срезается (Блокнот его пишет).
+/// Нулевой символ — признак UTF-16 без BOM: такие байты проходят как UTF-8.
+fn read_text_file(path: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| t!("import.read_failed", path = path.display(), e = e))?;
+    match String::from_utf8(bytes) {
+        Ok(s) if !s.contains('\0') => Ok(s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s)),
+        _ => Err(t!("import.not_utf8", path = path.display())),
+    }
+}
+
+/// Ни одной закладки в файле — отказ с объяснением, а не молчаливый ноль.
+fn import_html_text(conn: &Connection, text: &str, parent: Option<i64>) -> Result<usize, String> {
+    match db::import_html(conn, text, parent).map_err(|e| e.to_string())? {
+        0 => Err(t!("import.html_empty")),
+        n => Ok(n),
+    }
+}
+
+/// `false` — окно закрыли без выбора. Без `folder_id` — вся коллекция.
 #[tauri::command]
-async fn export_folder_html(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: i64) -> Result<bool, String> {
+async fn export_folder_html(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: Option<i64>) -> Result<bool, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.export_html"))
         .add_filter(t!("rfd.filter.html"), &["html", "htm"])
         .save_file().await
     else { return Ok(false) };
-    let content = { let c = state.db.lock().map_err(|e| e.to_string())?; db::export_html(&c, folder_id).map_err(|e| e.to_string())? };
+    let content = {
+        let c = state.db.lock().map_err(|e| e.to_string())?;
+        match folder_id {
+            Some(id) => db::export_html(&c, id),
+            None     => db::export_all_html(&c, &t!("folder.bookmarks")),
+        }.map_err(|e| e.to_string())?
+    };
     std::fs::write(file.path(), content.as_bytes()).map_err(|e| e.to_string())?;
     Ok(true)
 }
 
 /// `false` — окно закрыли без выбора.
 #[tauri::command]
-async fn export_folder_txt(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: i64) -> Result<bool, String> {
+async fn export_folder_txt(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: Option<i64>) -> Result<bool, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.export_txt"))
         .add_filter(t!("rfd.filter.txt"), &["txt"])
         .save_file().await
     else { return Ok(false) };
-    let content = { let c = state.db.lock().map_err(|e| e.to_string())?; db::export_txt(&c, folder_id, &t!("txt.note_label")).map_err(|e| e.to_string())? };
+    let content = {
+        let c = state.db.lock().map_err(|e| e.to_string())?;
+        match folder_id {
+            Some(id) => db::export_txt(&c, id, &t!("txt.note_label")),
+            None     => db::export_all_txt(&c, &t!("folder.bookmarks"), &t!("txt.note_label")),
+        }.map_err(|e| e.to_string())?
+    };
     std::fs::write(file.path(), content.as_bytes()).map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -2776,54 +2830,82 @@ fn backup_bad_config_file(name: &str) -> Result<std::path::PathBuf, String> {
     // Читаем БАЙТАМИ, не строкой: файл на то и испорчен, что мог оказаться
     // не-UTF-8, а копию человек должен получить в любом случае.
     let data = std::fs::read(&src).map_err(|e| e.to_string())?;
-    let (data, masked) = if name == "settings.json" {
-        match mask_token_bytes(&data) {
-            Some(m) => (m, true),
-            None    => (data, false),
-        }
-    } else {
-        (data, false)
-    };
+    let (data, masked) = if name == "settings.json" { mask_secrets(&data) } else { (data, false) };
     std::fs::write(&dst, &data).map_err(|e| e.to_string())?;
 
     logger::log(&format!(
         "испорченный {name} сохранён как {}{}",
         dst.display(),
         if name != "settings.json" { "" }
-        else if masked { " (токен расширения замаскирован)" }
+        else if masked { " (токен расширения и пароль прокси скрыты)" }
         else { " (токен расширения найти не удалось — копия как есть)" }
     ));
     Ok(dst)
 }
 
-/// Заменить значение `extensionToken` на `***`.
-///
-/// Файл `.bad` человек прикладывает к сообщению на форуме, а токен даёт доступ
-/// к локальному HTTP-серверу добавления закладок — в переписке ему не место.
-///
-/// Работаем по байтам и без разбора JSON: файл сюда попадает именно потому, что
-/// разобрать его не удалось. Ключ ASCII, поэтому находится и в сломанной
-/// кодировке. `None` — ключа или значения на месте нет; тогда копия уходит как
-/// есть, и это честнее, чем потерять её целиком.
-fn mask_token_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    const KEY: &[u8] = b"\"extensionToken\"";
-    let pos = data.windows(KEY.len()).position(|w| w == KEY)?;
+/// Копия испорченного settings.json без секретов. Файл `.bad` человек
+/// прикладывает к сообщению на форуме, а токен даёт доступ к добавлению ссылок
+/// и пароль прокси — к чужому прокси. Второе значение — нашёлся ли токен.
+fn mask_secrets(data: &[u8]) -> (Vec<u8>, bool) {
+    // UTF-16 («Юникод» в старом Блокноте): ключи в нём побайтно не найти.
+    let text = match encoding_rs::Encoding::for_bom(data) {
+        Some((enc, _)) if enc != encoding_rs::UTF_8 => enc.decode(data).0.into_owned().into_bytes(),
+        _ => data.to_vec(),
+    };
+    let (out, _) = mask_value_bytes(&text, b"proxyPass");
+    mask_value_bytes(&out, b"extensionToken")
+}
 
-    let mut i = pos + KEY.len();
-    while i < data.len() && (data[i] == b' ' || data[i] == b'\t' || data[i] == b':') {
-        i += 1;
-    }
-    if i >= data.len() || data[i] != b'"' {
-        return None;
-    }
-    let start = i + 1;
-    let end = start + data[start..].iter().position(|&b| b == b'"')?;
-
+/// Заменить значение ключа на `***` — работаем по байтам и без разбора JSON:
+/// файл сюда попадает именно потому, что разобрать его не удалось. Ключ ASCII,
+/// поэтому находится и в сломанной кодировке. Где кончается испорченное
+/// значение, не ясно — скрывается всё до конца строки. Ключа нет — копия как есть.
+fn mask_value_bytes(data: &[u8], key: &[u8]) -> (Vec<u8>, bool) {
+    let skip_ws = |mut i: usize| {
+        while data.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        i
+    };
     let mut out = Vec::with_capacity(data.len());
-    out.extend_from_slice(&data[..start]);
-    out.extend_from_slice(b"***");
-    out.extend_from_slice(&data[end..]);
-    Some(out)
+    let (mut done, mut found) = (0, false);
+    while let Some(pos) = data[done..].windows(key.len()).position(|w| w == key) {
+        let mut i = done + pos + key.len();
+        if data.get(i) == Some(&b'"') { i += 1; }
+        i = skip_ws(i);
+        if data.get(i) != Some(&b':') {
+            out.extend_from_slice(&data[done..i]);
+            done = i;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        let line_end = data[i..].iter().position(|b| matches!(b, b'\r' | b'\n')).map_or(data.len(), |n| i + n);
+        let (start, end) = if data.get(i) == Some(&b'"') {
+            // Кавычка закрывает значение, если дальше запятая, скобка или конец
+            // строки: в пароле, вписанном руками, она бывает не экранирована.
+            let (mut j, mut end) = (i + 1, line_end);
+            while j < line_end {
+                match data[j] {
+                    b'\\' => j += 1,
+                    b'"' => {
+                        let next = skip_ws(j + 1);
+                        if next >= line_end || matches!(data[next], b',' | b'}') { end = j; break; }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            (i + 1, end)
+        } else {
+            (i, line_end)
+        };
+        out.extend_from_slice(&data[done..start]);
+        if end > start {
+            out.extend_from_slice(b"***");
+            found = true;
+        }
+        done = end;
+    }
+    out.extend_from_slice(&data[done..]);
+    (out, found)
 }
 
 /// Обёртка для `load_or_init_token`: там имя файла известно заранее.
@@ -3277,7 +3359,8 @@ async fn pick_bookmarks_file(window: tauri::Window) -> Option<String> {
     rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.pick_bookmarks"))
-        .add_filter(t!("rfd.filter.bookmarks"), &["json", "sqlite"])
+        .add_filter(t!("rfd.filter.bookmarks"), &["json", "sqlite;Bookmarks"])   // rfd пишет «*.» + строка: выходит «*.sqlite;Bookmarks» — файл без расширения
+        .add_filter(t!("rfd.filter.all"), &["*"])
         .pick_file().await
         .map(|f| f.path().to_string_lossy().into_owned())
 }
@@ -3582,7 +3665,7 @@ async fn import_txt_file(
         .pick_file().await
     else { return Ok(None) };
     let path = file.path().to_path_buf();
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let content = read_text_file(&path)?;
 
     // Замок берём ПОСЛЕ диалога: MutexGuard через `.await` держать нельзя.
     let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -3612,7 +3695,7 @@ async fn import_txt_file(
 
 // ── Import commands ──────────────────────────────────────────────────────────
 
-/// `None` — окно закрыли без выбора; `Some(0)` — файл выбран, нового нет.
+/// `None` — окно закрыли без выбора.
 #[tauri::command]
 async fn import_html(state: tauri::State<'_, AppState>, window: tauri::Window, parent_id: Option<i64>) -> Result<Option<usize>, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
@@ -3621,9 +3704,9 @@ async fn import_html(state: tauri::State<'_, AppState>, window: tauri::Window, p
         .add_filter(t!("rfd.filter.html"), &["html", "htm"])
         .pick_file().await
     else { return Ok(None) };
-    let content = std::fs::read_to_string(file.path()).map_err(|e| e.to_string())?;
+    let content = read_text_file(file.path())?;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::import_html(&conn, &content, parent_id).map(Some).map_err(|e| e.to_string())
+    import_html_text(&conn, &content, parent_id).map(Some)
 }
 
 /// `None` — окно закрыли без выбора; `Some(0)` — файл выбран, нового нет.
@@ -3694,6 +3777,9 @@ async fn execute_import_db(
         return Err(t!("import.same_db"));
     }
 
+    let favicons_of = |db: &std::path::Path| db.with_file_name("Data").join("favicons");
+    let (src_icons, own_icons) = (favicons_of(&src_path), favicons_of(&current_path));
+
     let nodes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<db::SrcNode>, String> {
         let src = Connection::open_with_flags(
             &src_path,
@@ -3702,10 +3788,35 @@ async fn execute_import_db(
         db::read_src_nodes(&src).map_err(|e| e.to_string())
     }).await.map_err(|e| e.to_string())??;
 
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let current_urls = db::collect_urls(&conn).map_err(|e| e.to_string())?;
-    db::execute_import_from_nodes(&conn, &nodes, dest_parent, &current_urls)
-        .map_err(|e| e.to_string())
+    let (count, icons) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let current_urls = db::collect_urls(&conn).map_err(|e| e.to_string())?;
+        let icons = db::new_favicons(&nodes, &current_urls);
+        let count = db::execute_import_from_nodes(&conn, &nodes, dest_parent, &current_urls)
+            .map_err(|e| e.to_string())?;
+        (count, icons)
+    };
+    tauri::async_runtime::spawn_blocking(move || copy_favicons(&src_icons, &own_icons, &icons))
+        .await.map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// Файлы значков из папки другой базы. Свой файл с тем же именем остаётся:
+/// значок общий на домен. Отказ копирования импорту не мешает — в журнал.
+fn copy_favicons(src: &std::path::Path, dst: &std::path::Path, names: &[String]) {
+    let wanted: Vec<&String> = names.iter()
+        .filter(|n| thumb_file_name_ok(n) && !dst.join(n).exists() && src.join(n).is_file())
+        .collect();
+    if wanted.is_empty() { return; }
+    if let Err(e) = std::fs::create_dir_all(dst) {
+        logger::log(&format!("импорт из базы: папка значков не создана: {e}"));
+        return;
+    }
+    for n in wanted {
+        if let Err(e) = std::fs::copy(src.join(n), dst.join(n)) {
+            logger::log(&format!("импорт из базы: значок {n} не скопирован: {e}"));
+        }
+    }
 }
 
 // ── Extension token ──────────────────────────────────────────────────────────
@@ -5149,4 +5260,114 @@ mod tests {
         assert!(popup.contains("res.status === 'dialog'") && popup.contains("getMessage('st_dialog')"));
         assert!(main.split("#[cfg(test)]\nmod tests").next().unwrap().contains(r#"{"status":"dialog"}"#));
     }
+
+    /// Временная папка теста, своя на имя.
+    fn part3_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ua_part3_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn text_file_bom_and_foreign_encoding() {
+        let d = part3_dir("text");
+        let put = |name: &str, bytes: &[u8]| { let p = d.join(name); std::fs::write(&p, bytes).unwrap(); p };
+        let bom = put("bom.txt", "\u{feff}[Папка]\nA - https://a.example/\n".as_bytes());
+        assert_eq!(read_text_file(&bom).unwrap(), "[Папка]\nA - https://a.example/\n");
+        let (cp, _, _) = encoding_rs::WINDOWS_1251.encode("[Папка]");
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16).chain("[A]".encode_utf16()).flat_map(|u| u.to_le_bytes()).collect();
+        let want = |p: &std::path::Path| t!("import.not_utf8", path = p.display());
+        for (name, bytes) in [("cp1251.txt", cp.as_ref()), ("utf16.txt", &utf16[..]), ("utf16-nobom.txt", &utf16[2..])] {
+            let p = put(name, bytes);
+            assert_eq!(read_text_file(&p).unwrap_err(), want(&p), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn html_without_bookmarks_is_reported() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        assert_eq!(import_html_text(&conn, "<html><body>Просто страница</body></html>", None), Err(t!("import.html_empty")));
+        assert_eq!(import_html_text(&conn, "<DL><DT><A HREF=\"https://a.example/\">A</A></DL>", None), Ok(1));
+    }
+
+    #[test]
+    fn redirect_only_when_address_differs() {
+        let same = |a: &str, b: &str| assert_eq!(redirect_of(a, b, 200), None, "{a} → {b}");
+        same("https://a.example", "https://a.example/");
+        same("https://a.example/dir", "https://a.example/dir/");
+        same("https://a.example/dir/?q=1", "https://a.example/dir?q=1");
+        same("https://a.example/путь?q=слово", "https://a.example/%D0%BF%D1%83%D1%82%D1%8C?q=%D1%81%D0%BB%D0%BE%D0%B2%D0%BE");
+        same("https://a.example/%d0%bf", "https://a.example/%D0%BF");
+        same("https://пример.рф/", "https://xn--e1afmkfd.xn--p1ai/");
+        same("https://a.example/#глава", "https://a.example/");
+        same("https://A.example/x#a", "https://a.example/x#b");
+        for (a, b) in [("http://a.example/", "https://a.example/"), ("https://a.example/", "https://www.a.example/"),
+                       ("https://a.example/x", "https://a.example/y"), ("https://a.example/?q=1", "https://a.example/?q=2"),
+                       ("https://a.example/a%2Fb", "https://a.example/a/b")] {
+            assert_eq!(redirect_of(a, b, 200).as_deref(), Some(b));
+        }
+        assert_eq!(redirect_of("https://a.example/x", "https://a.example/404", 404), None, "ошибка, а не Redirect");
+        assert_eq!(redirect_of("https://a.example/x", "https://b.example/", 500), None);
+    }
+
+    #[test]
+    fn favicon_files_are_copied() {
+        let d = part3_dir("fav");
+        let (src, dst) = (d.join("src"), d.join("dst").join("favicons"));
+        std::fs::create_dir_all(&src).unwrap();
+        for (n, t) in [("a.png", "новый a"), ("b.ico", "новый b"), ("c.png", "лишний")] { std::fs::write(src.join(n), t).unwrap(); }
+        std::fs::write(d.join("secret.txt"), "x").unwrap();
+        let names: Vec<String> = ["a.png", "b.ico", "нет.png", "..\\secret.txt", "a.png"].map(String::from).to_vec();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("b.ico"), "свой b").unwrap();
+        copy_favicons(&src, &dst, &names);
+        let read = |n: &str| std::fs::read_to_string(dst.join(n)).ok();
+        assert_eq!(read("a.png").as_deref(), Some("новый a"));
+        assert_eq!(read("b.ico").as_deref(), Some("свой b"), "свой значок не перезаписывается");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2, "только нужные");
+        assert!(!d.join("dst").join("secret.txt").exists());
+        copy_favicons(&dst, &dst, &names);
+        assert_eq!(read("a.png").as_deref(), Some("новый a"), "общая папка Data: файл не портится");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bad_settings_copy_hides_proxy_password() {
+        let mask = |s: &str| { let (d, tok) = mask_secrets(s.as_bytes()); (String::from_utf8(d).unwrap(), tok) };
+        let (s, tok) = mask(r#"{ "proxyPass" : "па\"роль\\", "extensionToken":"abc", "proxyUser":"u", }"#);
+        assert_eq!((s.as_str(), tok), (r#"{ "proxyPass" : "***", "extensionToken":"***", "proxyUser":"u", }"#, true));
+        // Кавычка потерялась — скрывается всё до конца строки файла.
+        let (s, tok) = mask("{\n  \"proxyPass\": \"secret,\n  \"a\": 1\n}");
+        assert!(!s.contains("secret") && s.contains("\"a\": 1") && !tok, "{s}");
+        let (s, _) = mask("{ \"proxyPass\": secret\n}");
+        assert!(!s.contains("secret"), "значение без кавычек: {s}");
+        assert_eq!(mask(r#"{"proxyPass":"","x":1}"#).0, r#"{"proxyPass":"","x":1}"#);
+        assert_eq!(mask(r#"{"a":1}"#), (r#"{"a":1}"#.to_string(), false));
+        // Неэкранированная кавычка в пароле; одна строка; UTF-16.
+        let (s, tok) = mask(r#"{"proxyPass":"a"tail", "extensionToken":"abc"}"#);
+        assert_eq!((s.as_str(), tok), (r#"{"proxyPass":"***", "extensionToken":"***"}"#, true));
+        let utf16: Vec<u8> = "\u{feff}{\"proxyPass\":\"secret\"".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(String::from_utf8(mask_secrets(&utf16).0).unwrap(), "{\"proxyPass\":\"***\"");
+    }
+
+    /// Окна и меню — сторожа по исходникам; живьём проверяется отдельно.
+    #[test]
+    fn part3_ui_wiring() {
+        let js = include_str!("../../ui/app.js");
+        let main = include_str!("main.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        for cmd in ["export_folder_html", "export_folder_txt"] {
+            assert!(js.contains(&format!("invoke(\"{cmd}\", {{ folderId: null }})")), "{cmd}: вся коллекция");
+        }
+        assert!(!js.contains("joomfan.com"), "сайт программы — mucronix.com");
+        for url in ["https://mucronix.com/products/windows/url-album", "https://mucronix.com/docs/url-album",
+                    "https://github.com/mucronix/url-album-tauri/releases/latest"] {
+            assert!(js.contains(&format!("openWithBrowser('{url}', 'default')")), "{url}");
+        }
+        assert_eq!(js.matches("showNotice(t('rfd.import_html'), String(e))").count(), 2, "ошибка импорта HTML видна человеку");
+        assert!(main.contains(r#"&["json", "sqlite;Bookmarks"]"#), "Bookmarks — файл без расширения");
+    }
+
 }

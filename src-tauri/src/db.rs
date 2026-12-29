@@ -401,6 +401,8 @@ pub fn get_bookmarks(conn: &Connection, folder_id: i64) -> Result<Vec<Bookmark>>
     result
 }
 
+/// Буквы сравниваются без регистра, кириллица тоже: `LIKE` в SQLite умеет это
+/// только для латиницы, поэтому отбор идёт здесь. Корзина не показывается.
 pub fn search_bookmarks(
     conn: &Connection,
     query: &str,
@@ -408,46 +410,72 @@ pub fn search_bookmarks(
     by_url: bool,
     by_note: bool,
 ) -> Result<Vec<SearchResult>> {
-    let pattern = format!("%{query}%");
+    // Строчные буквы; русские — отдельной веткой, `to_lowercase` ищет по таблице
+    // и на большой базе удваивает время поиска. Буфер один на все строки.
+    fn fold(mut s: &str, buf: &mut String) {
+        buf.clear();
+        loop {
+            let n = s.bytes().position(|b| b >= 0x80).unwrap_or(s.len());
+            let from = buf.len();
+            buf.push_str(&s[..n]);
+            buf[from..].make_ascii_lowercase();
+            s = &s[n..];
+            let Some(c) = s.chars().next() else { return };
+            match c {
+                '\u{430}'..='\u{44f}' => buf.push(c),   // а–я
+                '\u{410}'..='\u{42f}' => buf.extend(char::from_u32(c as u32 + 0x20)),
+                _ => buf.extend(c.to_lowercase()),
+            }
+            s = &s[c.len_utf8()..];
+        }
+    }
+    let mut needle = String::new();
+    fold(query, &mut needle);
+    // Латинский запрос: русские буквы переводить незачем. Русский запрос:
+    // в чисто латинской строке (почти все адреса) его быть не может.
+    let latin = needle.is_ascii();
 
-    // Bookmark conditions (title/url/note)
-    let mut bm_conds: Vec<&str> = Vec::new();
-    if by_title { bm_conds.push("title LIKE ?1"); }
-    if by_url   { bm_conds.push("url   LIKE ?1"); }
-    if by_note  { bm_conds.push("note  LIKE ?1"); }
-
-    // Always search folders by name; bookmarks by the chosen fields.
-    let sql = if bm_conds.is_empty() {
+    let mut stmt = conn.prepare(
         "SELECT id, parent, kind, title, url, thumb, note, favicon
-         FROM nodes
-         WHERE kind = 'folder' AND title LIKE ?1
-         ORDER BY title".to_string()
-    } else {
-        format!(
-            "SELECT id, parent, kind, title, url, thumb, note, favicon
-             FROM nodes
-             WHERE (kind = 'folder' AND title LIKE ?1)
-                OR (kind = 'bookmark' AND ({bm}))
-             ORDER BY CASE kind WHEN 'folder' THEN 0 ELSE 1 END, title",
-            bm = bm_conds.join(" OR ")
-        )
-    };
-
-    let mut stmt = conn.prepare(&sql)?;
-    let result: rusqlite::Result<Vec<SearchResult>> = stmt.query_map(
-        rusqlite::params![pattern],
-        |row| Ok(SearchResult {
-            id:     row.get(0)?,
-            parent: row.get(1)?,
-            kind:   row.get(2)?,
-            title:  row.get(3)?,
-            url:    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            thumb:  row.get(5)?,
-            note:   row.get(6)?,
-            favicon: row.get(7)?,
-        }),
-    )?.collect();
-    result
+         FROM nodes WHERE deleted IS NULL OR deleted = 0",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut buf = String::new();
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut has = |col: usize| -> Result<bool> {
+            let rusqlite::types::ValueRef::Text(s) = row.get_ref(col)? else { return Ok(false) };
+            let s = std::str::from_utf8(s).unwrap_or("");
+            if latin {
+                buf.clear();
+                buf.push_str(s);
+                buf.make_ascii_lowercase();
+            } else if s.is_ascii() {
+                return Ok(false);
+            } else {
+                fold(s, &mut buf);
+            }
+            Ok(buf.contains(&needle))
+        };
+        // Папки — всегда по названию, ссылки — по выбранным полям.
+        let hit = if row.get_ref(2)?.as_str()? == "folder" { has(3)? } else {
+            (by_title && has(3)?) || (by_url && has(4)?) || (by_note && has(6)?)
+        };
+        if hit {
+            found.push(SearchResult {
+                id:      row.get(0)?,
+                parent:  row.get(1)?,
+                kind:    row.get(2)?,
+                title:   row.get(3)?,
+                url:     row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                thumb:   row.get(5)?,
+                note:    row.get(6)?,
+                favicon: row.get(7)?,
+            });
+        }
+    }
+    found.sort_by(|a, b| (a.kind != "folder", &a.title, a.id).cmp(&(b.kind != "folder", &b.title, b.id)));
+    Ok(found)
 }
 
 // ── Export helpers ───────────────────────────────────────────────────────────
@@ -482,7 +510,23 @@ fn get_subtree(conn: &Connection, folder_id: i64) -> Result<Vec<ExportNode>> {
                 CAST(strftime('%s', created, 'utc') AS INTEGER)
          FROM sub ORDER BY sort_idx, id",
     )?;
-    let result: Result<Vec<ExportNode>> = stmt.query_map(params![folder_id], |r| Ok(ExportNode {
+    let result: Result<Vec<ExportNode>> = stmt.query_map(params![folder_id], export_node)?.collect();
+    result
+}
+
+/// Все живые узлы коллекции; колонки — те же, что в `get_subtree`.
+fn get_live(conn: &Connection) -> Result<Vec<ExportNode>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, parent, kind, title, url, note,
+                CAST(strftime('%s', created, 'utc') AS INTEGER)
+         FROM nodes WHERE deleted IS NULL OR deleted = 0 ORDER BY sort_idx, id",
+    )?;
+    let result: Result<Vec<ExportNode>> = stmt.query_map([], export_node)?.collect();
+    result
+}
+
+fn export_node(r: &rusqlite::Row) -> Result<ExportNode> {
+    Ok(ExportNode {
         id:     r.get(0)?,
         parent: r.get(1)?,
         kind:   r.get(2)?,
@@ -491,8 +535,7 @@ fn get_subtree(conn: &Connection, folder_id: i64) -> Result<Vec<ExportNode>> {
         note:   r.get(5)?,
         // Дописано В КОНЕЦ: индексы 0–5 не сдвигаются
         add_date: r.get(6)?,
-    }))?.collect();
-    result
+    })
 }
 
 ///  ADD_DATE="…" для экспорта; без даты — пусто, атрибута нет совсем.
@@ -500,36 +543,61 @@ fn html_add_date_attr(n: &ExportNode) -> String {
     n.add_date.map(|s| format!(" ADD_DATE=\"{s}\"")).unwrap_or_default()
 }
 
-fn html_folder(nodes: &[ExportNode], parent: Option<i64>, depth: usize) -> String {
-    let indent = "  ".repeat(depth);
+/// Дети по родителю: поиск детей перебором всей базы на каждую папку — это
+/// «папки × база», на больших коллекциях секунды.
+type ByParent<'a> = std::collections::HashMap<Option<i64>, Vec<&'a ExportNode>>;
+
+fn by_parent(nodes: &[ExportNode]) -> ByParent<'_> {
+    let mut map = ByParent::new();
+    for n in nodes { map.entry(n.parent).or_default().push(n); }
+    map
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn html_folder(nodes: &ByParent, parent: Option<i64>, depth: usize) -> String {
+    let indent = "    ".repeat(depth);
     let mut out = String::new();
-    for n in nodes.iter().filter(|n| n.parent == parent) {
+    for n in nodes.get(&parent).into_iter().flatten() {
+        let (date, title) = (html_add_date_attr(n), html_escape(&n.title));
         if n.kind == "folder" {
-            out.push_str(&format!("{indent}<DT><H3{}>{}</H3>\n{indent}<DL><p>\n", html_add_date_attr(n), n.title));
+            out.push_str(&format!("{indent}<DT><H3{date}>{title}</H3>\n{indent}<DL><p>\n"));
             out.push_str(&html_folder(nodes, Some(n.id), depth + 1));
             out.push_str(&format!("{indent}</DL><p>\n"));
         } else if let Some(ref url) = n.url {
-            out.push_str(&format!("{indent}<DT><A HREF=\"{url}\"{}>{}</A>\n", html_add_date_attr(n), n.title));
+            out.push_str(&format!("{indent}<DT><A HREF=\"{}\"{date}>{title}</A>\n", html_escape(url)));
         }
     }
     out
 }
 
+fn html_page(nodes: &[ExportNode], parent: Option<i64>, title: &str) -> String {
+    let title = html_escape(title);
+    let body = html_folder(&by_parent(nodes), parent, 1);
+    format!(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+        <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+        <TITLE>{title}</TITLE>\n<H1>{title}</H1>\n<DL><p>\n{body}</DL>\n"
+    )
+}
+
 pub fn export_html(conn: &Connection, folder_id: i64) -> Result<String> {
     let nodes = get_subtree(conn, folder_id)?;
     let root = nodes.iter().find(|n| n.id == folder_id).map(|n| n.title.as_str()).unwrap_or("Bookmarks");
-    let body = html_folder(&nodes, Some(folder_id), 1);
-    Ok(format!(
-        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
-         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
-         <TITLE>{root}</TITLE>\n<H1>{root}</H1>\n<DL><p>\n{body}</DL>\n"
-    ))
+    Ok(html_page(&nodes, Some(folder_id), root))
 }
 
-fn txt_folder(nodes: &[ExportNode], parent: Option<i64>, depth: usize, note_label: &str) -> String {
+/// Вся коллекция: папки верхнего уровня и ссылки в корне, без корзины.
+pub fn export_all_html(conn: &Connection, title: &str) -> Result<String> {
+    Ok(html_page(&get_live(conn)?, None, title))
+}
+
+fn txt_folder(nodes: &ByParent, parent: Option<i64>, depth: usize, note_label: &str) -> String {
     let prefix = "  ".repeat(depth);
     let mut out = String::new();
-    for n in nodes.iter().filter(|n| n.parent == parent) {
+    for n in nodes.get(&parent).into_iter().flatten() {
         if n.kind == "folder" {
             out.push_str(&format!("{prefix}[{}]\n", n.title));
             out.push_str(&txt_folder(nodes, Some(n.id), depth + 1, note_label));
@@ -559,8 +627,15 @@ fn txt_folder(nodes: &[ExportNode], parent: Option<i64>, depth: usize, note_labe
 pub fn export_txt(conn: &Connection, folder_id: i64, note_label: &str) -> Result<String> {
     let nodes = get_subtree(conn, folder_id)?;
     let root = nodes.iter().find(|n| n.id == folder_id).map(|n| n.title.as_str()).unwrap_or("");
-    let body = txt_folder(&nodes, Some(folder_id), 0, note_label);
+    let body = txt_folder(&by_parent(&nodes), Some(folder_id), 0, note_label);
     Ok(format!("[{root}]\n{body}"))
+}
+
+/// Вся коллекция без корзины. Файл этого формата обязан начинаться с папки,
+/// поэтому всё лежит в общей папке `title`.
+pub fn export_all_txt(conn: &Connection, title: &str, note_label: &str) -> Result<String> {
+    let body = txt_folder(&by_parent(&get_live(conn)?), None, 0, note_label);
+    Ok(format!("[{title}]\n{body}"))
 }
 
 // ── Import ───────────────────────────────────────────────────────────────────
@@ -630,12 +705,46 @@ pub fn import(conn: &Connection, nodes: &[ParsedNode], dest_parent: Option<i64>)
 
 // ── HTML / TXT / Sync importers ──────────────────────────────────────────────
 
+/// Имена для кодов 160–255 по порядку (Latin-1), как в HTML.
+const LATIN1_ENTITIES: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr \
+    deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest \
+    Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml \
+    ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig \
+    agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml \
+    eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+
+fn html_entity(name: &str) -> Option<char> {
+    if let Some(num) = name.strip_prefix('#') {
+        let code = match num.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None      => num.parse().ok()?,
+        };
+        return char::from_u32(code).filter(|c| *c != '\0');
+    }
+    Some(match name {
+        "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'',
+        "ndash" => '–', "mdash" => '—', "hellip" => '…', "bull" => '•', "trade" => '™', "euro" => '€',
+        "lsquo" => '‘', "rsquo" => '’', "sbquo" => '‚', "ldquo" => '“', "rdquo" => '”', "bdquo" => '„',
+        "lsaquo" => '‹', "rsaquo" => '›', "larr" => '←', "rarr" => '→', "ensp" | "emsp" | "thinsp" => ' ',
+        _ => char::from_u32(160 + LATIN1_ENTITIES.split_whitespace().position(|n| n == name)? as u32)?,
+    })
+}
+
+/// Один проход: `&amp;lt;` — это текст «&lt;», а не «<». Без `;` — не сущность,
+/// иначе в адресе `?a=1&copy=2` пропала бы часть.
 fn html_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-     .replace("&lt;", "<")
-     .replace("&gt;", ">")
-     .replace("&quot;", "\"")
-     .replace("&#39;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let len = rest[1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '#')).map(|n| n + 1);
+        match len.filter(|&n| rest[n..].starts_with(';')).and_then(|n| Some((n, html_entity(&rest[1..n])?))) {
+            Some((n, c)) => { out.push(c); rest = &rest[n + 1..]; }
+            None         => { out.push('&'); rest = &rest[1..]; }
+        }
+    }
+    out + rest
 }
 
 // ── Даты источника при импорте ───────────────────────────────────────────────
@@ -651,16 +760,46 @@ fn valid_unix(secs: i64) -> Option<i64> {
     (UNIX_MIN..UNIX_MAX).contains(&secs).then_some(secs)
 }
 
-/// `ADD_DATE="секунды"` в теге `<A …>` или `<H3 …>` (регистр не важен).
-/// Ищем только внутри открывающего тега — в названии ссылки не ищем.
-fn html_add_date(line: &str, tag: &str) -> Option<i64> {
-    let lower = line.to_ascii_lowercase();  // ASCII: позиции байтов те же
-    let start = lower.find(tag)?;
-    let end = start + lower[start..].find('>')?;
-    let attrs = &lower[start..end];
-    let v = attrs.find("add_date=\"")? + "add_date=\"".len();
-    let val = &attrs[v..v + attrs[v..].find('"')?];
-    valid_unix(val.trim().parse::<i64>().ok()?)
+/// Конец открывающего тега — `>` вне кавычек. Кавычка открывается только
+/// сразу после `=`: в старых выгрузках кавычки в адресах не экранированы.
+fn html_tag_end(tag: &str) -> Option<usize> {
+    let (mut quote, mut prev) = (None, b' ');
+    for (i, b) in tag.bytes().enumerate() {
+        match quote {
+            Some(q) => if b == q { quote = None },
+            None if b == b'>' => return Some(i),
+            None => if prev == b'=' && (b == b'"' || b == b'\'') { quote = Some(b) },
+        }
+        prev = b;
+    }
+    tag.find('>')
+}
+
+/// Значение атрибута открывающего тега (`tag` — от `<` до `>`, без него).
+fn html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = &tag[tag.find(|c: char| c.is_ascii_whitespace())?..];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() { return None; }
+        let end = rest.find(|c: char| c == '=' || c.is_ascii_whitespace()).unwrap_or(rest.len());
+        let key = &rest[..end];
+        rest = rest[end..].trim_start();
+        let Some(val) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let val = val.trim_start();
+        let (value, tail) = match val.chars().next() {
+            Some(q @ ('"' | '\'')) => val[1..].split_once(q).unwrap_or((&val[1..], "")),
+            _ => val.split_at(val.find(|c: char| c.is_ascii_whitespace()).unwrap_or(val.len())),
+        };
+        if key.eq_ignore_ascii_case(name) { return Some(value); }
+        rest = tail;
+    }
+}
+
+/// `ADD_DATE="секунды"` тега `<A …>` или `<H3 …>`.
+fn html_add_date(tag: &str) -> Option<i64> {
+    valid_unix(html_attr(tag, "add_date")?.trim().parse::<i64>().ok()?)
 }
 
 /// Chromium `date_added`: микросекунды от 01.01.1601 UTC, строкой или числом.
@@ -679,73 +818,61 @@ fn firefox_date(us: Option<i64>) -> Option<i64> {
     valid_unix(us? / 1_000_000)
 }
 
-fn extract_h3(line: &str) -> Option<String> {
-    let start = line.find("<H3").or_else(|| line.find("<h3"))?;
-    let open_end = line[start..].find('>')? + start + 1;
-    let close = line.find("</H3>").or_else(|| line.find("</h3>"))?;
-    if open_end > close { return None; }
-    Some(html_unescape(line[open_end..close].trim()))
+/// Текст элемента, начатого в `from`, и позиция после него. Закрывающий тег не
+/// нашёлся до следующего такого же элемента — текст кончается на строке или теге.
+/// `lower` — та же строка в нижнем регистре ASCII, позиции байтов совпадают.
+fn html_text<'a>(html: &'a str, lower: &str, from: usize, name: &str) -> (&'a str, usize) {
+    let end = lower[from..].find(&format!("</{name}")).map(|n| from + n)
+        .filter(|&end| !lower[from..end].contains(&format!("<{name} ")))
+        .unwrap_or_else(|| lower[from..].find(['<', '\n']).map_or(html.len(), |n| from + n));
+    (&html[from..end], end)
 }
 
-fn extract_a(line: &str) -> Option<(String, String)> {
-    let href_pos = if let Some(p) = line.find("HREF=\"") { p + 6 }
-                   else if let Some(p) = line.find("href=\"") { p + 6 }
-                   else { return None; };
-    let href_end = href_pos + line[href_pos..].find('"')?;
-    let url = line[href_pos..href_end].to_string();
-    let tag_end = href_end + line[href_end..].find('>')? + 1;
-    let close = line.find("</A>").or_else(|| line.find("</a>"))?;
-    if tag_end > close { return None; }
-    let title = html_unescape(line[tag_end..close].trim());
-    Some((url, title))
-}
-
+/// Разбор идёт по тегам, а не по строкам: файл бывает записан одной строкой.
 pub fn import_html(conn: &Connection, html: &str, dest_parent: Option<i64>) -> Result<usize> {
-    conn.execute_batch("BEGIN")?;
+    let tx = conn.unchecked_transaction()?;
+    let lower = html.to_ascii_lowercase();
     let mut folder_stack: Vec<Option<i64>> = Vec::new();
     let mut pending_folder: Option<i64> = None;
     let mut sort_counters: std::collections::HashMap<Option<i64>, i64> = std::collections::HashMap::new();
     let mut count = 0usize;
+    let mut pos = 0usize;
 
-    for line in html.lines() {
-        let t = line.trim();
-        let tl: String = t.chars().map(|c| c.to_ascii_lowercase()).collect();
-
-        if tl.starts_with("<dl") {
-            let parent = pending_folder.take().or_else(|| {
-                folder_stack.last().copied().flatten().or(dest_parent)
-            });
-            folder_stack.push(parent);
-        } else if tl.starts_with("</dl") {
-            folder_stack.pop();
-        } else if tl.contains("<h3") {
-            if let Some(title) = extract_h3(t) {
-                let parent = folder_stack.last().copied().flatten().or(dest_parent);
-                let c = sort_counters.entry(parent).or_insert(0);
-                let si = *c; *c += 1;
+    while let Some(start) = lower[pos..].find('<').map(|n| pos + n) {
+        if lower[start..].starts_with("<!--") {
+            pos = lower[start..].find("-->").map_or(start + 4, |n| start + n + 3);
+            continue;
+        }
+        pos = start + 1;
+        let name_len = lower[pos..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '/')).unwrap_or(lower.len() - pos);
+        let name = &lower[pos..pos + name_len];
+        let parent = folder_stack.last().copied().flatten().or(dest_parent);
+        match name {
+            "dl"  => folder_stack.push(pending_folder.take().or(parent)),
+            "/dl" => { folder_stack.pop(); }
+            "h3" | "a" => {
+                let Some(tag_end) = html_tag_end(&html[start..]).map(|n| start + n) else { continue };
+                let tag = &html[start..tag_end];
+                let url = html_attr(tag, "href").map(|u| html_unescape(u.trim()));
+                if name == "a" && url.is_none() { continue; }
+                let (text, next) = html_text(html, &lower, tag_end + 1, name);
+                pos = next;
+                let title = html_unescape(text.trim());
+                let idx = sort_counters.entry(parent).or_insert(0);
                 conn.execute(
-                    "INSERT INTO nodes (parent, kind, title, sort_idx, created) VALUES (?1, 'folder', ?2, ?3,
-                         COALESCE(datetime(?4, 'unixepoch', 'localtime'), datetime('now', 'localtime')))",
-                    params![parent, &title, si, html_add_date(t, "<h3")],
+                    "INSERT INTO nodes (parent, kind, title, url, sort_idx, created) VALUES (?1, ?2, ?3, ?4, ?5,
+                     COALESCE(datetime(?6, 'unixepoch', 'localtime'), datetime('now', 'localtime')))",
+                    params![parent, if name == "a" { "bookmark" } else { "folder" }, title,
+                            if name == "a" { url } else { None }, *idx, html_add_date(tag)],
                 )?;
+                *idx += 1;
                 count += 1;
-                pending_folder = Some(conn.last_insert_rowid());
+                if name == "h3" { pending_folder = Some(conn.last_insert_rowid()); }
             }
-        } else if tl.contains("<a ") && tl.contains("href") {
-            if let Some((url, title)) = extract_a(t) {
-                let parent = folder_stack.last().copied().flatten().or(dest_parent);
-                let c = sort_counters.entry(parent).or_insert(0);
-                let si = *c; *c += 1;
-                conn.execute(
-                    "INSERT INTO nodes (parent, kind, title, url, sort_idx, created) VALUES (?1, 'bookmark', ?2, ?3, ?4,
-                         COALESCE(datetime(?5, 'unixepoch', 'localtime'), datetime('now', 'localtime')))",
-                    params![parent, &title, &url, si, html_add_date(t, "<a ")],
-                )?;
-                count += 1;
-            }
+            _ => {}
         }
     }
-    conn.execute_batch("COMMIT")?;
+    tx.commit()?;
     Ok(count)
 }
 
@@ -946,7 +1073,15 @@ pub fn import_txt(conn: &Connection, text: &str, dest_parent: Option<i64>) -> Re
                 (leading > li || (leading == li && !trimmed.contains(" - "))).then_some(text)
             })
         };
-        let sep = if is_folder || note.is_some() { None } else { trimmed.rfind(" - ") };
+        // Ссылка без названия выгружается как « - URL»: отступ на пробел больше
+        // чётного, а после обрезки от разделителя остаётся «- ».
+        let link = if is_folder || note.is_some() { None } else {
+            trimmed.rfind(" - ").map(|p| (trimmed[..p].trim(), trimmed[p + 3..].trim())).or_else(|| {
+                let url = trimmed.strip_prefix("- ")?.trim();
+                (leading % 2 == 1 && (url.contains("://") || !url.contains(char::is_whitespace)))
+                    .then_some(("", url))
+            })
+        };
 
         // Стек выталкивают ТОЛЬКО структурные строки — папка и ссылка.
         // Раньше это делала каждая непустая строка, до разбора: любая строка,
@@ -955,7 +1090,7 @@ pub fn import_txt(conn: &Connection, text: &str, dest_parent: Option<i64>) -> Re
         // один из способов такую строку получить; случайный мусор в середине
         // файла ломал дерево точно так же, а по счётчику `skipped` отличить
         // безобидный мусор от сбежавшей ветки нельзя — цифра одна и та же.
-        if is_folder || sep.is_some() {
+        if is_folder || link.is_some() {
             while stack.len() > 1 && stack.last().map(|(d, _)| *d >= depth).unwrap_or(false) {
                 stack.pop();
             }
@@ -977,9 +1112,7 @@ pub fn import_txt(conn: &Connection, text: &str, dest_parent: Option<i64>) -> Re
             // Не пишем сразу: заметка может продолжаться следующими
             // строками, и запись идёт одним UPDATE при её закрытии.
             note_ctx = Some((bid, leading, note.to_string()));
-        } else if let Some(sep) = sep {
-            let title = trimmed[..sep].trim();
-            let url = trimmed[sep + 3..].trim();
+        } else if let Some((title, url)) = link {
             let c = sort_counters.entry(Some(parent_id)).or_insert(0);
             let si = *c; *c += 1;
             conn.execute(
@@ -1109,6 +1242,14 @@ pub fn import_firefox(conn: &Connection, places_path: &str, browser_name: &str) 
         "SELECT id FROM moz_bookmarks WHERE parent IS NULL LIMIT 1", [], |r| r.get(0),
     ).unwrap_or(1);
 
+    // Метки — папки внутри служебной «tags», в них те же ссылки второй раз.
+    // Узнаём по признаку, а не по названию: так может называться и своя папка.
+    let tags_ff_id: Option<i64> = ff.query_row(
+        "SELECT id FROM moz_bookmarks WHERE guid = 'tags________'", [], |r| r.get(0),
+    ).or_else(|_| ff.query_row(
+        "SELECT folder_id FROM moz_bookmarks_roots WHERE root_name = 'tags'", [], |r| r.get(0),
+    )).ok();
+
     struct FfNode { id: i64, parent: i64, bk_type: i64, title: Option<String>, fk: Option<i64>, pos: i64,
                     added: Option<i64> }
 
@@ -1146,7 +1287,8 @@ pub fn import_firefox(conn: &Connection, places_path: &str, browser_name: &str) 
     id_map.insert(root_ff_id, db_root);
 
     for node in &ff_nodes {
-        if node.id == root_ff_id { continue; }
+        // Содержимое «tags» пропадает само: у него нет родителя в id_map
+        if node.id == root_ff_id || Some(node.id) == tags_ff_id { continue; }
         let Some(&parent_db) = id_map.get(&node.parent) else { continue };
         match node.bk_type {
             2 => {
@@ -1329,19 +1471,32 @@ fn next_sort_idx(dest: &Connection, parent: Option<i64>) -> i64 {
     ).unwrap_or(0)
 }
 
+/// Ссылки источника, которых ещё нет в открытой базе.
+fn new_bookmarks<'a>(
+    nodes: &'a [SrcNode],
+    current_urls: &'a std::collections::HashSet<String>,
+) -> impl Iterator<Item = &'a SrcNode> {
+    nodes.iter()
+        .filter(|n| n.kind == "bookmark")
+        .filter(|n| n.url.as_deref()
+            .is_some_and(|u| !u.is_empty() && !current_urls.contains(&normalize_url_for_dedup(u))))
+}
+
+/// Имена файлов значков, которые нужны импортируемым ссылкам.
+pub fn new_favicons(nodes: &[SrcNode], current_urls: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut names: Vec<String> = new_bookmarks(nodes, current_urls).filter_map(|n| n.favicon.clone()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn execute_import_from_nodes(
     dest: &Connection,
     nodes: &[SrcNode],
     dest_parent: Option<i64>,
     current_urls: &std::collections::HashSet<String>,
 ) -> Result<usize> {
-    let new_bm_ids: std::collections::HashSet<i64> = nodes.iter()
-        .filter(|n| n.kind == "bookmark")
-        .filter(|n| n.url.as_deref()
-            .map(|u| !u.is_empty() && !current_urls.contains(&normalize_url_for_dedup(u)))
-            .unwrap_or(false))
-        .map(|n| n.id)
-        .collect();
+    let new_bm_ids: std::collections::HashSet<i64> = new_bookmarks(nodes, current_urls).map(|n| n.id).collect();
 
     if new_bm_ids.is_empty() { return Ok(0); }
 
@@ -2737,4 +2892,180 @@ mod tests {
         c.execute("UPDATE nodes SET parent = ?1 WHERE id = ?2", params![b, a]).unwrap();
         assert_eq!(orphans_to_trash(&c).unwrap(), 0);
     }
+
+    /// Дерево живых узлов строками «путь | название | адрес» — для сравнения
+    /// базы до выгрузки и после обратного импорта.
+    fn paths(c: &Connection) -> Vec<String> {
+        let nodes = get_tree(c).unwrap();
+        let path = |mut p: Option<i64>| {
+            let mut out = Vec::new();
+            while let Some(id) = p {
+                let n = nodes.iter().find(|n| n.id == id).unwrap();
+                out.insert(0, n.title.clone());
+                p = n.parent;
+            }
+            out.join("/")
+        };
+        let mut v: Vec<String> = nodes.iter()
+            .map(|n| format!("{} | {} | {}", path(n.parent), n.title, n.url.as_deref().unwrap_or("папка")))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn mem() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        c
+    }
+
+    /// «Перенос → Экспорт»: все папки верхнего уровня и ссылки в корне, без корзины.
+    #[test]
+    fn export_all_takes_whole_collection_without_trash() {
+        let src = mem();
+        let a = folder(&src, None, "Первая", 0);
+        link(&src, Some(a), "a", "https://a.example/", 0);
+        let b = folder(&src, None, "Вторая", 1);
+        let b2 = folder(&src, Some(b), "Вложенная", 0);
+        link(&src, Some(b2), "b", "https://b.example/", 0);
+        link(&src, None, "в корне", "https://root.example/", 2);
+        let want = paths(&src);
+        let gone = folder(&src, None, "Удалённая", 3);
+        link(&src, Some(gone), "x", "https://trash.example/", 0);
+        let gone_link = link(&src, None, "y", "https://trash2.example/", 4);
+        src.execute("UPDATE nodes SET deleted = 1 WHERE id IN (?1, ?2) OR parent = ?1", params![gone, gone_link]).unwrap();
+
+        let html = export_all_html(&src, "Закладки").unwrap();
+        assert!(!html.contains("trash"), "корзина в HTML: {html}");
+        let dest = mem();
+        import_html(&dest, &html, None).unwrap();
+        assert_eq!(paths(&dest), want, "HTML: коллекция вернулась не целиком");
+
+        let txt = export_all_txt(&src, "Закладки", "Заметка:").unwrap();
+        assert!(!txt.contains("trash"), "корзина в TXT: {txt}");
+        let dest = mem();
+        let res = import_txt(&dest, &txt, None).unwrap();
+        assert_eq!((res.links, res.folders, res.skipped), (3, 4, 0), "TXT: {txt}");
+        assert!(paths(&dest).contains(&"Закладки | в корне | https://root.example/".to_string()), "{:?}", paths(&dest));
+    }
+
+    /// Знаки разметки в названиях и адресах возвращаются без изменений.
+    #[test]
+    fn html_roundtrip_keeps_markup_characters() {
+        let src = mem();
+        let root = folder(&src, None, "R&D <отдел> \"А\"", 0);
+        for (i, (t, u)) in [
+            ("Тег </A> и <b>жирный</b>", "https://a.example/?a=1&b=2&copy=3"),
+            ("&amp; &lt; это текст", "https://b.example/?q=\"x\"&amp;y"),
+            ("it's > всё", "https://c.example/'q'"),
+        ].iter().enumerate() {
+            link(&src, Some(root), t, u, i as i64);
+        }
+        let sub = folder(&src, Some(root), "</H3>", 9);
+        link(&src, Some(sub), "", "https://d.example/", 0);
+        let dest = mem();
+        import_html(&dest, &export_html(&src, root).unwrap(), None).unwrap();
+        // Файл с одной папкой возвращает её содержимое; имя корня — в <H1>.
+        let mut want: Vec<String> = paths(&src).into_iter().filter(|l| !l.starts_with(" | "))
+            .map(|l| l.replacen("R&D <отдел> \"А\"", "", 1).trim_start_matches('/').to_string()).collect();
+        want.sort();
+        assert_eq!(paths(&dest), want);
+    }
+
+    #[test]
+    fn txt_untitled_link_returns() {
+        let src = mem();
+        let root = folder(&src, None, "Папка", 0);
+        let a = link(&src, Some(root), "", "https://a.example/", 0);
+        src.execute("UPDATE nodes SET note = 'заметка' WHERE id = ?1", [a]).unwrap();
+        let sub = folder(&src, Some(root), "Вложенная", 1);
+        link(&src, Some(sub), "", "https://b.example/", 0);
+        link(&src, Some(sub), "Обычная", "https://c.example/", 1);
+        let txt = export_txt(&src, root, "Заметка:").unwrap();
+        let dest = mem();
+        let res = import_txt(&dest, &txt, None).unwrap();
+        assert_eq!((res.links, res.skipped), (3, 0), "{txt}");
+        assert_eq!(paths(&dest), paths(&src));
+        let note: Option<String> = dest.query_row("SELECT note FROM nodes WHERE url = 'https://a.example/'", [], |r| r.get(0)).unwrap();
+        assert_eq!(note.as_deref(), Some("заметка"));
+        // Хвост старой заметки в нулевой колонке ссылкой не становится.
+        let res = import_txt(&mem(), "[П]\nA - https://a.example/\n  Заметка: список\n- молоко\n - купить хлеб\n", None).unwrap();
+        assert_eq!((res.links, res.skipped), (1, 2));
+    }
+
+    #[test]
+    fn html_import_decodes_entities() {
+        let c = mem();
+        import_html(&c, "<DL><p>\n<DT><H3>R&amp;D</H3>\n<DL><p>\n\
+            <DT><A HREF=\"https://a.example/?a=1&amp;b=2&copy=3\">&laquo;&#1040;&#x411;&raquo; &apos;&mdash;&nbsp;&amp;lt; &unknown; AT&T</A>\n</DL><p>\n</DL><p>", None).unwrap();
+        let (t, u): (String, String) = c.query_row("SELECT title, url FROM nodes WHERE kind='bookmark'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(u, "https://a.example/?a=1&b=2&copy=3");
+        assert_eq!(t, "«АБ» '—\u{a0}&lt; &unknown; AT&T");
+        assert_eq!(id_of(&c, "R&D"), 1);
+    }
+
+    /// Весь файл одной строкой; закладки после закрытой папки — уровнем выше.
+    #[test]
+    fn html_import_reads_single_line_file() {
+        let multi = "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n\
+            <DT><H3 ADD_DATE=\"1600000000\">Папка</H3>\n<DL><p>\n<DT><A HREF=\"https://a.example/\" ADD_DATE=\"1600000000\">A</A>\n\
+            <DT><H3>Внутри</H3>\n<DL><p>\n<DT><a href='https://b.example/'>B</a>\n</DL><p>\n</DL><p>\n\
+            <DT><A HREF=\"https://c.example/\" ICON=\"data:image/png;base64,AA>BB==\">C</A>\n</DL><p>\n";
+        let want = vec![" | C | https://c.example/", " | Папка | папка", "Папка | A | https://a.example/",
+                        "Папка | Внутри | папка", "Папка/Внутри | B | https://b.example/"];
+        for text in [multi.to_string(), multi.replace('\n', "")] {
+            let c = mem();
+            assert_eq!(import_html(&c, &text, None).unwrap(), 5);
+            assert_eq!(paths(&c), want);
+            let secs: i64 = c.query_row("SELECT strftime('%s', created, 'utc') + 0 FROM nodes WHERE title='A'", [], |r| r.get(0)).unwrap();
+            assert_eq!(secs, 1_600_000_000);
+        }
+    }
+
+    /// Метки Firefox лежат папками в служебной «tags» — второй раз ссылки не приходят.
+    #[test]
+    fn firefox_tags_not_imported_twice() {
+        let p = std::env::temp_dir().join(format!("ua_ff_tags_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        {
+            let f = Connection::open(&p).unwrap();
+            f.execute_batch("CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, parent INTEGER, type INTEGER,
+                    title TEXT, fk INTEGER, position INTEGER, dateAdded INTEGER, guid TEXT);
+                INSERT INTO moz_places VALUES (10, 'https://a.example/');
+                INSERT INTO moz_bookmarks VALUES (1, 0, 2, '', NULL, 0, NULL, 'root________'),
+                    (2, 1, 2, 'menu', NULL, 0, NULL, 'menu________'), (4, 1, 2, 'tags', NULL, 1, NULL, 'tags________'),
+                    (5, 2, 1, 'A', 10, 0, NULL, 'aaaaaaaaaaaa'), (6, 4, 2, 'метка', NULL, 0, NULL, 'bbbbbbbbbbbb'),
+                    (7, 6, 1, NULL, 10, 0, NULL, 'cccccccccccc'),
+                    (8, 2, 2, 'tags', NULL, 1, NULL, 'dddddddddddd'), (9, 8, 1, 'B', 10, 0, NULL, 'eeeeeeeeeeee');").unwrap();
+        }
+        let c = mem();
+        let res = import_firefox(&c, p.to_str().unwrap(), "Firefox");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(res.unwrap(), (2, 2), "{:?}", paths(&c));
+        assert_eq!(paths(&c), vec![" | Firefox | папка", "Firefox | menu | папка", "Firefox/menu | A | https://a.example/",
+            "Firefox/menu | tags | папка", "Firefox/menu/tags | B | https://a.example/"], "своя папка «tags» остаётся");
+    }
+
+    #[test]
+    fn search_ignores_case_and_trash() {
+        let c = mem();
+        let f = folder(&c, None, "ЁЛКИ и Палки", 0);
+        let a = link(&c, Some(f), "Рецепты Борща", "https://A.example/Путь", 0);
+        c.execute("UPDATE nodes SET note = 'Привет, МИР' WHERE id = ?1", [a]).unwrap();
+        let pct = link(&c, Some(f), "скидка 100%", "https://b.example/", 1);
+        let gone = folder(&c, None, "рецепты из корзины", 1);
+        let inner = link(&c, Some(gone), "рецепты внутри", "https://c.example/", 0);
+        c.execute("UPDATE nodes SET deleted = 1 WHERE id IN (?1, ?2)", params![gone, inner]).unwrap();
+        c.execute("UPDATE nodes SET deleted = NULL WHERE id = ?1", [pct]).unwrap();
+        let ids = |q: &str, t, u, n| search_bookmarks(&c, q, t, u, n).unwrap().iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids("рецепты", true, true, true), vec![a]);
+        assert_eq!(ids("БОРЩА", true, false, false), vec![a]);
+        assert_eq!(ids("ёлки", true, true, true), vec![f]);
+        assert_eq!(ids("a.EXAMPLE/путь", false, true, false), vec![a]);
+        assert_eq!(ids("мир", false, false, true), vec![a]);
+        assert!(ids("мир", true, true, false).is_empty());
+        assert_eq!(ids("0%", true, true, true), vec![pct], "знак % — просто знак");
+    }
+
 }

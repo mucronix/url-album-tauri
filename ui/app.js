@@ -1409,7 +1409,12 @@ async function invokeFolderImport(action, parentId) {
         openBrowserImportDialog();
         return;
       case 'import-html':
-        count = (await invoke('import_html', { parentId })) ?? 0;   // null — окно закрыли
+        try {
+          count = (await invoke('import_html', { parentId })) ?? 0;   // null — окно закрыли
+        } catch (e) {
+          showNotice(t('rfd.import_html'), String(e));
+          return;
+        }
         break;
       // Один пункт на два формата: что за файл — решает Rust по содержимому.
       // Ошибку ловим здесь, а не общим `catch` ниже: у этой команды есть
@@ -1728,7 +1733,7 @@ document.getElementById('about-link-repo').addEventListener('click', e => {
 });
 document.getElementById('about-link-site').addEventListener('click', e => {
   e.preventDefault();
-  openWithBrowser('https://joomfan.com/katalog/ad/programmy-dlya-windows/url-album', 'default');
+  openWithBrowser('https://mucronix.com/products/windows/url-album', 'default');
 });
 
 // ── Delete bookmark ───────────────────────────────────────────────────────
@@ -3900,17 +3905,15 @@ function handleMenuAction(action) {
     case 'nav-back':    goBack();    break;
     case 'nav-forward': goForward(); break;
     case 'nav-up':      goUp();      break;
-    // ── Export (whole DB via root folder) ──
+    // ── Export: вся коллекция ──
     case 'export-html': {
-      const fid = allFolders.find(f => f.parent == null)?.id ?? activeFolderId;
-      if (fid != null) invoke("export_folder_html", { folderId: fid })
+      invoke("export_folder_html", { folderId: null })
         .then(saved => { if (saved) setStatus(t('status.export_html_done')); })   // false — окно закрыли
         .catch(e => { logUi('экспорт не удался: ' + e); setStatus(t('status.export_failed')); });
       break;
     }
     case 'export-txt': {
-      const fid = allFolders.find(f => f.parent == null)?.id ?? activeFolderId;
-      if (fid != null) invoke("export_folder_txt", { folderId: fid })
+      invoke("export_folder_txt", { folderId: null })
         .then(saved => { if (saved) setStatus(t('status.export_txt_done')); })
         .catch(e => { logUi('экспорт не удался: ' + e); setStatus(t('status.export_failed')); });
       break;
@@ -3956,7 +3959,7 @@ function handleMenuAction(action) {
     case 'import-html':
       invoke("import_html")
         .then(n => { if (n > 0) { refreshTree(); } })   // null — окно закрыли
-        .catch(e => console.error('import_html:', e));
+        .catch(e => showNotice(t('rfd.import_html'), String(e)));
       break;
     case 'import-folder':
       invoke("import_uadat_pick")
@@ -4057,10 +4060,10 @@ function handleMenuAction(action) {
 
     // ── Справка ──
     case 'help-topics':
-      showNotice(t('menu.help.topics'), t('notice.coming_soon'));
+      openWithBrowser('https://mucronix.com/docs/url-album', 'default');
       break;
     case 'open-website':
-      openWithBrowser('https://joomfan.com/katalog/ad/programmy-dlya-windows/url-album', 'default');
+      openWithBrowser('https://mucronix.com/products/windows/url-album', 'default');
       break;
     case 'open-repo':
       openWithBrowser('https://github.com/mucronix/url-album-tauri', 'default');
@@ -4069,7 +4072,7 @@ function handleMenuAction(action) {
       openWithBrowser('https://github.com/mucronix/url-album-tauri/issues/new', 'default');
       break;
     case 'check-updates':
-      showNotice(t('menu.help.updates'), t('notice.coming_soon'));
+      openWithBrowser('https://github.com/mucronix/url-album-tauri/releases/latest', 'default');
       break;
     case 'about':
       openAboutDialog();
