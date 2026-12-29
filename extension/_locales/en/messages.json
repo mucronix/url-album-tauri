@@ -44,6 +44,9 @@
   "st_exists_root": {
     "message": "Already in the root"
   },
+  "st_dialog": {
+    "message": "Check and save it in the program"
+  },
   "st_added": {
     "message": "Added ✓"
   }

@@ -5,7 +5,7 @@ const { invoke }         = window.__TAURI__.core;
 const { convertFileSrc } = window.__TAURI__.core;
 
 const MAX_FAVICON_CONCURRENCY = 5; // intentional per-domain rate limiting
-const APP_VERSION = '2.3.5-beta';
+const APP_VERSION = '2.3.6-beta';
 
 // ── Словарь интерфейса ─────────────────────────────────────────────────────
 // Словарь кладёт Rust скриптом инициализации до загрузки app.js
@@ -1409,7 +1409,12 @@ async function invokeFolderImport(action, parentId) {
         openBrowserImportDialog();
         return;
       case 'import-html':
-        count = (await invoke('import_html', { parentId })) ?? 0;   // null — окно закрыли
+        try {
+          count = (await invoke('import_html', { parentId })) ?? 0;   // null — окно закрыли
+        } catch (e) {
+          showNotice(t('rfd.import_html'), String(e));
+          return;
+        }
         break;
       // Один пункт на два формата: что за файл — решает Rust по содержимому.
       // Ошибку ловим здесь, а не общим `catch` ниже: у этой команды есть
@@ -1728,7 +1733,7 @@ document.getElementById('about-link-repo').addEventListener('click', e => {
 });
 document.getElementById('about-link-site').addEventListener('click', e => {
   e.preventDefault();
-  openWithBrowser('https://joomfan.com/katalog/ad/programmy-dlya-windows/url-album', 'default');
+  openWithBrowser('https://mucronix.com/products/windows/url-album', 'default');
 });
 
 // ── Delete bookmark ───────────────────────────────────────────────────────
@@ -1768,6 +1773,8 @@ function decrementFolderBadge(parentId) {
 }
 
 function deleteBookmark(node) {
+  // Выделенная в списке папка: Del и пункты меню — со всем содержимым, как из дерева
+  if (node.kind === 'folder') { deleteFolder(node); return; }
   deleteConfirm(t('confirm.delete_link', { title: node.title }), async () => {
     // Capture next item BEFORE DOM changes
     const nextEl = findNextAfterDelete(node.id);
@@ -2441,7 +2448,7 @@ function showContextMenu(e, node) {
   ctxMenuEl.appendChild(ctxSep());
 
   ctxMenuEl.appendChild(
-    ctxItem("image",   t('ctx.link.open_thumb'),  "F12",
+    ctxItem("image",   t('ctx.link.open_thumb'),  "",
       // Отказ теперь настоящий (ShellExecuteW), и его надо показать: без catch
       // это молчаливый unhandled rejection — файл удалён, а в ответ ничего.
       () => invoke("open_file", { path: thumbFilePath(node.thumb) })
@@ -3013,7 +3020,7 @@ const MENU_DATA = [
     id: 'links', label: t('menu.links'),
     items: [
       { label: t('menu.links.new'),                   icon: 'new',      action: 'new-link'                },
-      { label: t('menu.links.edit'),                  icon: 'edit',     shortcut: 'F2',  action: 'properties' },
+      { label: t('menu.links.edit'),                  icon: 'edit',     shortcut: 'F4',  action: 'properties' },
       { label: t('menu.links.delete'),                 icon: 'trash',    shortcut: 'Del', action: 'delete-link' },
       '---',
       { label: t('menu.links.open'),                        icon: 'open',     shortcut: 'Enter', action: 'open-link' },
@@ -3898,17 +3905,15 @@ function handleMenuAction(action) {
     case 'nav-back':    goBack();    break;
     case 'nav-forward': goForward(); break;
     case 'nav-up':      goUp();      break;
-    // ── Export (whole DB via root folder) ──
+    // ── Export: вся коллекция ──
     case 'export-html': {
-      const fid = allFolders.find(f => f.parent == null)?.id ?? activeFolderId;
-      if (fid != null) invoke("export_folder_html", { folderId: fid })
+      invoke("export_folder_html", { folderId: null })
         .then(saved => { if (saved) setStatus(t('status.export_html_done')); })   // false — окно закрыли
         .catch(e => { logUi('экспорт не удался: ' + e); setStatus(t('status.export_failed')); });
       break;
     }
     case 'export-txt': {
-      const fid = allFolders.find(f => f.parent == null)?.id ?? activeFolderId;
-      if (fid != null) invoke("export_folder_txt", { folderId: fid })
+      invoke("export_folder_txt", { folderId: null })
         .then(saved => { if (saved) setStatus(t('status.export_txt_done')); })
         .catch(e => { logUi('экспорт не удался: ' + e); setStatus(t('status.export_failed')); });
       break;
@@ -3954,7 +3959,7 @@ function handleMenuAction(action) {
     case 'import-html':
       invoke("import_html")
         .then(n => { if (n > 0) { refreshTree(); } })   // null — окно закрыли
-        .catch(e => console.error('import_html:', e));
+        .catch(e => showNotice(t('rfd.import_html'), String(e)));
       break;
     case 'import-folder':
       invoke("import_uadat_pick")
@@ -4030,9 +4035,11 @@ function handleMenuAction(action) {
         .catch(e => console.error('create_new_db:', e));
       break;
     case 'clear-db':
-      deleteConfirm(t('confirm.clear_db'), async () => {
+      showConfirm(t('confirm.clear_db'), async () => {
         await flushNoteEdit();
-        await Promise.all([invoke('clear_db'), invoke('clear_screenshots')]).catch(console.error);
+        // Рисунки стирает сама clear_db, после успешной очистки.
+        try { await invoke('clear_db'); }
+        catch (e) { console.error(e); showNotice(t('notice.error'), t('notice.clear_db_failed', { e })); return; }
         // В очищенной базе Rust заводит «Новые ссылки» — дерево перечитать.
         allNodes = await invoke('get_tree').catch(e => { console.error(e); return []; });
         allFolders = allNodes.filter(n => n.kind === 'folder');
@@ -4053,10 +4060,10 @@ function handleMenuAction(action) {
 
     // ── Справка ──
     case 'help-topics':
-      showNotice(t('menu.help.topics'), t('notice.coming_soon'));
+      openWithBrowser('https://mucronix.com/docs/url-album', 'default');
       break;
     case 'open-website':
-      openWithBrowser('https://joomfan.com/katalog/ad/programmy-dlya-windows/url-album', 'default');
+      openWithBrowser('https://mucronix.com/products/windows/url-album', 'default');
       break;
     case 'open-repo':
       openWithBrowser('https://github.com/mucronix/url-album-tauri', 'default');
@@ -4065,7 +4072,7 @@ function handleMenuAction(action) {
       openWithBrowser('https://github.com/mucronix/url-album-tauri/issues/new', 'default');
       break;
     case 'check-updates':
-      showNotice(t('menu.help.updates'), t('notice.coming_soon'));
+      openWithBrowser('https://github.com/mucronix/url-album-tauri/releases/latest', 'default');
       break;
     case 'about':
       openAboutDialog();
@@ -4107,26 +4114,39 @@ function handleMenuAction(action) {
   }
 }
 
+/// Буква сочетания с Ctrl, строчная латинская, или ''. Латинская раскладка — по
+/// букве, как и была (Caps Lock не важен); нелатинская (русская, украинская) — по
+/// клавише. Alt исключён: Ctrl+Alt — это AltGr, набор символа.
+function ctrlLetter(e) {
+  if (!e.ctrlKey) return '';
+  if (/^[a-z]$/i.test(e.key)) return e.key.toLowerCase();
+  if (e.altKey || !/^(?!\p{Script=Latin})\p{L}$/u.test(e.key)) return '';
+  return /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase() ?? '';
+}
+
 document.addEventListener('keydown', e => {
   const _editing = e.target.matches('input,textarea,select') || e.target.isContentEditable;
+  const letter = ctrlLetter(e);
   if (e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyV' && appSettings.logEnabled) {
     e.preventDefault(); runVerifyState(); return;
   }
   if (e.altKey && e.key === 'ArrowLeft'  && !_editing) { e.preventDefault(); goBack();    return; }
   if (e.altKey && e.key === 'ArrowRight' && !_editing) { e.preventDefault(); goForward(); return; }
   if (e.altKey && e.key === 'ArrowUp'    && !_editing) { e.preventDefault(); goUp();      return; }
-  if (e.ctrlKey && e.key === 'f') {
+  if (letter === 'f' && !e.shiftKey) {
     e.preventDefault(); handleMenuAction('find'); return;
   }
-  if (e.ctrlKey && e.shiftKey && e.key === 'N') {
+  if (letter === 'n' && e.shiftKey) {
     e.preventDefault(); handleMenuAction('new-link'); return;
   }
-  if (e.ctrlKey && !e.shiftKey && e.key === 'n') {
+  if (letter === 'n' && !e.shiftKey) {
     e.preventDefault(); handleMenuAction('new-folder'); return;
   }
 
-  // Ctrl+C — copy URL of selected card or active bookmark
-  if (e.ctrlKey && e.key === 'c' && !window.getSelection()?.toString()) {
+  // Ctrl+C — copy URL of selected card or active bookmark. Выделен текст (и в
+  // поле ввода) — копирует его сам браузер.
+  const _fieldSel = _editing && e.target.selectionStart !== e.target.selectionEnd;
+  if (letter === 'c' && !e.shiftKey && !_fieldSel && !window.getSelection()?.toString()) {
     const selected = gridEl.querySelector(".card.selected");
     const url = selected?.dataset.url || ctxTarget?.url || activeBookmarkNode?.url;
     if (url) { e.preventDefault(); navigator.clipboard.writeText(url).catch(() => {}); }

@@ -4,6 +4,7 @@
 mod i18n;
 #[cfg(test)]
 mod i18n_audit;
+mod choice_dialog;
 mod clipboard;
 mod db;
 mod importer;
@@ -112,6 +113,10 @@ fn set_folder_opener(state: tauri::State<AppState>, id: i64, opener: Option<Stri
 #[tauri::command]
 fn delete_folder(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    delete_folder_in(&conn, id)
+}
+
+fn delete_folder_in(conn: &Connection, id: i64) -> Result<(), String> {
     // Оба шага обязаны быть атомарными: отказ между ними пометил бы содержимое
     // удалённым, оставив саму папку в дереве — визуально пустая папка, и
     // содержимого нет даже в корзине.
@@ -1276,6 +1281,14 @@ async fn refresh_thumb(
 #[tauri::command]
 fn delete_node(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    delete_node_in(&conn, id)
+}
+
+/// Папка удаляется только с содержимым: иначе потомки остаются живыми, и после
+/// очистки корзины их родителя в базе нет — не видны, но поиск их находит.
+fn delete_node_in(conn: &Connection, id: i64) -> Result<(), String> {
+    let kind: Option<String> = conn.query_row("SELECT kind FROM nodes WHERE id=?1", [id], |r| r.get(0)).ok();
+    if kind.as_deref() == Some("folder") { return delete_folder_in(conn, id); }
     conn.execute(
         "UPDATE nodes SET deleted=1, deleted_parent=parent, parent=NULL WHERE id=?1",
         rusqlite::params![id],
@@ -1327,6 +1340,30 @@ fn is_non_http_scheme(url: &str) -> bool {
     false
 }
 
+/// Адрес для сравнения: без части после `#` и косой черты в конце пути, русские
+/// буквы — в той записи, в какой их отправляет браузер (`%D0…`, `xn--…`).
+fn address_key(url: &str) -> Option<String> {
+    let mut u = reqwest::Url::parse(url).ok()?;
+    u.set_fragment(None);
+    let path = u.path().trim_end_matches('/').to_string();
+    let query = u.query().map(|q| format!("?{q}")).unwrap_or_default();
+    // `%d0` и `%D0` — одно и то же
+    let mut tail = format!("{path}{query}").into_bytes();
+    for i in 0..tail.len().saturating_sub(2) {
+        if tail[i] == b'%' { tail[i + 1..i + 3].make_ascii_uppercase(); }
+    }
+    let host = u.host_str().unwrap_or("");
+    Some(format!("{}://{}:{}@{host}:{:?}{}", u.scheme(), u.username(), u.password().unwrap_or(""),
+                 u.port_or_known_default(), String::from_utf8(tail).ok()?))
+}
+
+/// Куда привела переадресация. `None` — адрес тот же по сути или страница
+/// ответила ошибкой: тогда это «Ошибка», а не «Redirect».
+fn redirect_of(asked: &str, got: &str, status: u16) -> Option<String> {
+    let same = asked == got || address_key(asked).is_some_and(|a| Some(a) == address_key(got));
+    (status < 400 && !same).then(|| got.to_string())
+}
+
 #[tauri::command]
 async fn check_url(url: String) -> UrlCheckResult {
     if is_non_http_scheme(&url) {
@@ -1363,7 +1400,7 @@ async fn check_url(url: String) -> UrlCheckResult {
             }
             UrlCheckResult {
                 ok: status < 400, timed_out: false,
-                redirect: (final_url != url).then_some(final_url),
+                redirect: redirect_of(&url, &final_url, status),
                 err: None, url, status, ms, skipped: false,
             }
         }
@@ -1415,20 +1452,18 @@ fn sort_all_bookmarks(state: tauri::State<AppState>, by: String, desc: bool) -> 
 
 // ── Database management ───────────────────────────────────────────────────────
 
-#[tauri::command]
-fn clear_screenshots(state: tauri::State<AppState>) -> Result<usize, String> {
-    let db_dir = state.db_path.lock().map_err(|e| e.to_string())?
-        .parent().ok_or("no parent")?.to_path_buf();
-    let data_dir = db_dir.join("Data");
-    if !data_dir.exists() { return Ok(0); }
-    let mut deleted = 0usize;
-    for entry in std::fs::read_dir(&data_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.path().extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false) {
-            if std::fs::remove_file(entry.path()).is_ok() { deleted += 1; }
-        }
+/// Очистка базы вместе с её рисунками. Файлы — только после успешной очистки и
+/// только записанные в этой базе: `Data` бывает общей у нескольких баз.
+fn clear_nodes_and_thumbs(conn: &Connection, data_dir: &std::path::Path) -> Result<(), String> {
+    let thumbs: Vec<String> = conn
+        .prepare("SELECT DISTINCT thumb FROM nodes WHERE thumb IS NOT NULL")
+        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    clear_nodes(conn)?;
+    for name in thumbs.iter().filter(|n| thumb_file_name_ok(n)) {
+        let _ = std::fs::remove_file(data_dir.join(name));
     }
-    Ok(deleted)
+    Ok(())
 }
 
 /// Тело очистки базы, одной транзакцией; служебная «Новые ссылки» заводится
@@ -1456,7 +1491,12 @@ fn clear_nodes(conn: &Connection) -> Result<(), String> {
 #[tauri::command]
 fn clear_db(state: tauri::State<AppState>) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    clear_nodes(&conn)?;
+    // Захват `db` → `db_path`, как в switch_db. База остаётся занятой, пока
+    // стираются файлы: id после очистки идут с единицы, и снимок новой ссылки
+    // получил бы имя стираемого.
+    let data_dir = state.db_path.lock().map_err(|e| e.to_string())?
+        .parent().ok_or("no parent")?.join("Data");
+    clear_nodes_and_thumbs(&conn, &data_dir)?;
 
     // VACUUM сжимает файл, и только ПОСЛЕ COMMIT — внутри транзакции он не работает.
     if let Err(e) = conn.execute_batch("VACUUM") {
@@ -1509,20 +1549,53 @@ fn init_new_db(conn: &Connection) -> Result<(), String> {
     find_or_create_inbox_folder(conn).map(|_| ())
 }
 
+/// Читается ли существующий файл как база — до обычного открытия: оно пишет в
+/// файл (режим WAL, миграции), а пустой молча превратило бы в новую базу.
+/// Проход по `nodes` — тот же, что при каждом открытии делает `db::init`.
+fn check_db_readable(path: &std::path::Path) -> Result<(), i18n::Msg> {
+    use std::io::Read;
+    let plain = |e: String| i18n::Msg { ui: e.clone(), log: e };
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(16).read_to_end(&mut head))
+        .map_err(|e| plain(e.to_string()))?;
+    if head != b"SQLite format 3\0" { return Err(t_msg!("startup.not_a_db")); }
+
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| plain(e.to_string()))?;
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).map_err(|e| plain(e.to_string()));
+    if count("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nodes'")? > 0 {
+        count("SELECT COUNT(*) FROM nodes WHERE length(created) = 12")?;
+    }
+    Ok(())
+}
+
 /// База при старте программы. Файла не было (первый запуск) — новая база,
 /// с «Новые ссылки»; в существующую, даже пустую, ничего не добавляется.
-/// Ошибка — готовая строка для журнала.
-fn open_startup_db(path: &std::path::Path) -> Result<Connection, String> {
+/// Ошибка — причина для окна и журнала; испорченный файл не меняется.
+fn open_startup_db(path: &std::path::Path) -> Result<Connection, i18n::Msg> {
+    let plain = |e: String| i18n::Msg { ui: e.clone(), log: e };
     let is_new = !path.exists();
-    let conn = Connection::open(path)
-        .map_err(|e| format!("не удалось открыть базу {}: {e}", path.display()))?;   // i18n: не переводится — журнал (окна ещё нет)
+    if !is_new { check_db_readable(path)?; }
+    let conn = Connection::open(path).map_err(|e| plain(e.to_string()))?;
     if is_new {
         init_new_db(&conn)
     } else {
         db::init(&conn).map_err(|e| e.to_string())
     }
-    .map_err(|e| format!("не удалось подготовить базу {}: {e}", path.display()))?;   // i18n: не переводится — журнал (окна ещё нет)
+    .map_err(plain)?;
+    rescue_orphans(&conn);
     Ok(conn)
+}
+
+/// Остатки прежних удалений — в корзину (`db::orphans_to_trash`). Отказ
+/// открытию базы не мешает.
+fn rescue_orphans(conn: &Connection) {
+    match db::orphans_to_trash(conn) {
+        Ok(0)  => {}
+        Ok(n)  => logger::log(&format!("остатки прежних удалений перенесены в корзину: {n}")),
+        Err(e) => logger::log(&format!("остатки прежних удалений не перенесены: {e}")),
+    }
 }
 
 /// Create a new empty database at a user-chosen path, then open it.
@@ -1555,39 +1628,122 @@ async fn create_new_db(state: tauri::State<'_, AppState>, _window: tauri::Window
     Ok(true)
 }
 
+/// Текст окна, когда база при запуске не открылась.
+fn startup_error_text(path: &std::path::Path, reason: &str) -> String {
+    t!("startup.db_failed", path = path.display(), reason)
+}
+
 // ── Last-used DB persistence (portable: last_db.txt next to exe) ─────────────
 
+/// Папка программы.
+fn program_dir() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// Путь к базе для записи в файл рядом с exe: база в папке программы — путь
+/// от этой папки (скопированная программа откроет свою базу, а не ту, что
+/// осталась в старой папке), остальные — полный.
+fn portable_path(path: &std::path::Path, exe_dir: &std::path::Path) -> String {
+    let inside = |p: &std::path::Path, dir: &std::path::Path| p.strip_prefix(dir).ok().map(|r| r.to_path_buf());
+    inside(path, exe_dir)
+        .or_else(|| inside(&canonical(path), &canonical(exe_dir)))
+        .unwrap_or_else(|| path.to_path_buf())
+        .to_string_lossy().into_owned()
+}
+
+/// Обратно к `portable_path`. Полный путь (прежние версии) — как есть.
+fn resolve_portable(text: &str, exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(exe_dir.join(text)) }
+}
+
+/// Содержимое recent_dbs.txt после открытия `path`: она первая, без повторов.
+fn recent_dbs_updated(existing: &str, path: &std::path::Path, exe_dir: &std::path::Path) -> String {
+    let first = portable_path(path, exe_dir);
+    let mut entries = vec![first];
+    for old in existing.lines().filter_map(|l| resolve_portable(l, exe_dir)) {
+        let old = portable_path(&old, exe_dir);
+        if !entries.contains(&old) { entries.push(old); }
+    }
+    entries.truncate(10);
+    entries.join("\n")
+}
+
 fn last_db_file() -> Option<std::path::PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("last_db.txt"))
+    Some(program_dir()?.join("last_db.txt"))
 }
 
 fn save_last_db(path: &std::path::Path) {
-    if let Some(f) = last_db_file() {
-        if let Err(e) = std::fs::write(f, path.to_string_lossy().as_bytes()) {
+    if let (Some(f), Some(dir)) = (last_db_file(), program_dir()) {
+        if let Err(e) = std::fs::write(f, portable_path(path, &dir)) {
             logger::log(&format!("не удалось записать last_db.txt: {e}"));
         }
     }
 }
 
-fn load_last_db() -> Option<std::path::PathBuf> {
+fn last_db_record() -> Option<std::path::PathBuf> {
     let content = std::fs::read_to_string(last_db_file()?).ok()?;
-    let p = std::path::PathBuf::from(content.trim());
-    if p.exists() { Some(p) } else { None }
+    resolve_portable(&content, &program_dir()?)
+}
+
+/// Ответ на вопрос «базы из last_db.txt нет на месте».
+enum MissingDb { Retry, Pick(std::path::PathBuf), Program, Exit }
+
+/// Какую базу открыть при запуске. Записи о прежней нет — album.db рядом с
+/// программой. Запись есть, а файла нет (отключён диск, сменилась буква) —
+/// решает человек: молча открытая album.db выглядела бы как пропажа ссылок.
+/// `None` — выйти.
+fn choose_startup_db(record: Option<std::path::PathBuf>, exe_dir: &std::path::Path,
+                     ask: &mut dyn FnMut(&std::path::Path) -> MissingDb) -> Option<std::path::PathBuf> {
+    let own = exe_dir.join("album.db");
+    let Some(path) = record else { return Some(own) };
+    while !path.exists() {
+        match ask(&path) {
+            MissingDb::Retry   => {}
+            MissingDb::Pick(p) => return Some(p),
+            MissingDb::Program => return Some(own),
+            MissingDb::Exit    => return None,
+        }
+    }
+    Some(path)
+}
+
+/// Вопрос о пропавшей базе — системным окном: окна программы ещё нет.
+fn ask_missing_db(path: &std::path::Path, exe_dir: &std::path::Path) -> MissingDb {
+    let program = if exe_dir.join("album.db").exists() { t!("missing_db.program") } else { t!("missing_db.program_new") };
+    let options = [t!("missing_db.retry"), t!("missing_db.pick"), program, t!("missing_db.exit")];
+    let text = t!("missing_db.text", path = path.display());
+    loop {
+        match choice_dialog::choose("URL Album", &t!("missing_db.title"), &text, &options) {
+            Ok(Some(0)) => return MissingDb::Retry,
+            Ok(Some(1)) => {
+                let picked = rfd::FileDialog::new()
+                    .set_title(t!("rfd.open_db"))
+                    .add_filter(t!("rfd.filter.app_db"), &["db"])
+                    .set_directory(exe_dir)
+                    .pick_file();
+                if let Some(p) = picked { return MissingDb::Pick(p); }
+            }
+            Ok(Some(2)) => return MissingDb::Program,
+            Ok(_) => return MissingDb::Exit,
+            Err(e) => {
+                logger::log(&format!("окно выбора базы не показано: {e}"));
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error)
+                    .set_title("URL Album").set_description(&text).show();
+                return MissingDb::Exit;
+            }
+        }
+    }
 }
 
 fn recent_dbs_file() -> Option<std::path::PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("recent_dbs.txt"))
+    Some(program_dir()?.join("recent_dbs.txt"))
 }
 
 fn save_recent_db(path: &std::path::Path) {
-    let Some(f) = recent_dbs_file() else { return };
-    let path_str = path.to_string_lossy().into_owned();
+    let (Some(f), Some(dir)) = (recent_dbs_file(), program_dir()) else { return };
     let existing = std::fs::read_to_string(&f).unwrap_or_default();
-    let entries: Vec<String> = std::iter::once(path_str.clone())
-        .chain(existing.lines().filter(|l| !l.trim().is_empty() && *l != path_str).map(String::from))
-        .take(10)
-        .collect();
-    if let Err(e) = std::fs::write(f, entries.join("\n")) {
+    if let Err(e) = std::fs::write(f, recent_dbs_updated(&existing, path, &dir)) {
         logger::log(&format!("не удалось записать recent_dbs.txt: {e}"));
     }
 }
@@ -1602,6 +1758,7 @@ fn switch_db(state: tauri::State<'_, AppState>, new_path: std::path::PathBuf) ->
 
     let new_conn = Connection::open(&new_path).map_err(|e| e.to_string())?;
     db::init(&new_conn).map_err(|e| e.to_string())?;
+    rescue_orphans(&new_conn);
     migrate_thumb_to_filename(&new_conn, &new_path.parent().unwrap_or(&new_path).join("Data"));
     *db_guard = new_conn;
 
@@ -1646,27 +1803,65 @@ fn backup_result(path: &std::path::Path, wal_warn: Option<String>) -> String {
     s
 }
 
+/// Имя копии по умолчанию — с датой: имя самой базы вело бы в неё же.
+fn backup_file_name(db: &std::path::Path, date: &str) -> String {
+    format!("{}-{date}.db", db.file_stem().unwrap_or_default().to_string_lossy())
+}
+
+/// Настоящий путь: регистр, `..`, ссылки. Нет файла или диск этого не
+/// умеет — путь как есть.
+fn canonical(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Копия файла базы. `fs::copy` файла в себя отвечает «успешно» и заполняет
+/// его нулями, поэтому сначала проверка, потом запись.
+fn copy_db_file(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let target = canonical(dest);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut own = src.as_os_str().to_owned();
+        own.push(suffix);
+        if target == canonical(std::path::Path::new(&own)) {
+            return Err(t!("backup.same_file"));
+        }
+    }
+    // Та же база под другим именем (жёсткая ссылка, сетевой путь к своей
+    // папке) по пути не узнаётся. Но она у нас открыта — монопольно такой
+    // файл не открыть, и до записи дело не дойдёт.
+    if dest.exists() {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).share_mode(0).open(dest).map_err(|e| e.to_string())?;
+    }
+    std::fs::copy(src, dest).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Годится ли папка для копии с рисунками: не папка базы (копия легла бы на
+/// саму базу) и не `Data` (копия копировала бы сама себя без конца).
+fn check_backup_dir(db: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let db_dir = db.parent().ok_or("no parent")?;
+    let dest = canonical(dest);
+    if dest == canonical(db_dir) { return Err(t!("backup.same_dir")); }
+    if dest.starts_with(canonical(&db_dir.join("Data"))) { return Err(t!("backup.inside_data")); }
+    Ok(())
+}
+
 /// `None` — окно закрыли без выбора.
 #[tauri::command]
 async fn backup_db(state: tauri::State<'_, AppState>, window: tauri::Window) -> Result<Option<String>, String> {
-    let (src, src_dir, src_name) = {
-        let p = state.db_path.lock().map_err(|e| e.to_string())?.clone();
-        let dir = p.parent().ok_or("no parent")?.to_path_buf();
-        let name = p.file_name().ok_or("no filename")?.to_string_lossy().into_owned();
-        (p, dir, name)
-    };
+    let src = state.db_path.lock().map_err(|e| e.to_string())?.clone();
+    let src_dir = src.parent().ok_or("no parent")?.to_path_buf();
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.backup"))
         .add_filter(t!("rfd.filter.db"), &["db"])
-        .set_file_name(&src_name)
+        .set_file_name(backup_file_name(&src, &logger::local_date()))
         .set_directory(&src_dir)
         .save_file().await
     else { return Ok(None) };
 
     // Диалог уже закрыт — дальше ни одного .await, guard внутри хелпера безопасен.
     let wal_warn = checkpoint_before_copy(&state);
-    std::fs::copy(&src, file.path()).map_err(|e| e.to_string())?;
+    copy_db_file(&src, file.path())?;
     Ok(Some(backup_result(file.path(), wal_warn)))
 }
 
@@ -1702,17 +1897,12 @@ async fn backup_db_with_data(state: tauri::State<'_, AppState>, window: tauri::W
     else { return Ok(None) };
     let dest = dest_folder.path().to_path_buf();
 
-    // Bug 2 fix: prevent dest == db_dir which would overwrite the source DB
-    let canon_dest = std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
-    let canon_src  = std::fs::canonicalize(&db_dir).unwrap_or_else(|_| db_dir.clone());
-    if canon_dest == canon_src {
-        return Err(t!("backup.same_dir"));
-    }
+    check_backup_dir(&db_src, &dest)?;
 
     // Copy the DB file itself
     // Диалог уже закрыт — дальше ни одного .await, guard внутри хелпера безопасен.
     let wal_warn = checkpoint_before_copy(&state);
-    std::fs::copy(&db_src, dest.join(&db_name)).map_err(|e| e.to_string())?;
+    copy_db_file(&db_src, &dest.join(&db_name))?;
 
     // Bug 1 fix: recursively copy Data/ so favicons/ subdirectory is included
     let data_src = db_dir.join("Data");
@@ -1751,30 +1941,60 @@ fn sort_folder(
     Ok(ids)
 }
 
-/// `false` — окно закрыли без выбора.
+/// Текстовый файл для импорта: только UTF-8, BOM срезается (Блокнот его пишет).
+/// Нулевой символ — признак UTF-16 без BOM: такие байты проходят как UTF-8.
+fn read_text_file(path: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| t!("import.read_failed", path = path.display(), e = e))?;
+    match String::from_utf8(bytes) {
+        Ok(s) if !s.contains('\0') => Ok(s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s)),
+        _ => Err(t!("import.not_utf8", path = path.display())),
+    }
+}
+
+/// Ни одной закладки в файле — отказ с объяснением, а не молчаливый ноль.
+fn import_html_text(conn: &Connection, text: &str, parent: Option<i64>) -> Result<usize, String> {
+    match db::import_html(conn, text, parent).map_err(|e| e.to_string())? {
+        0 => Err(t!("import.html_empty")),
+        n => Ok(n),
+    }
+}
+
+/// `false` — окно закрыли без выбора. Без `folder_id` — вся коллекция.
 #[tauri::command]
-async fn export_folder_html(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: i64) -> Result<bool, String> {
+async fn export_folder_html(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: Option<i64>) -> Result<bool, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.export_html"))
         .add_filter(t!("rfd.filter.html"), &["html", "htm"])
         .save_file().await
     else { return Ok(false) };
-    let content = { let c = state.db.lock().map_err(|e| e.to_string())?; db::export_html(&c, folder_id).map_err(|e| e.to_string())? };
+    let content = {
+        let c = state.db.lock().map_err(|e| e.to_string())?;
+        match folder_id {
+            Some(id) => db::export_html(&c, id),
+            None     => db::export_all_html(&c, &t!("folder.bookmarks")),
+        }.map_err(|e| e.to_string())?
+    };
     std::fs::write(file.path(), content.as_bytes()).map_err(|e| e.to_string())?;
     Ok(true)
 }
 
 /// `false` — окно закрыли без выбора.
 #[tauri::command]
-async fn export_folder_txt(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: i64) -> Result<bool, String> {
+async fn export_folder_txt(state: tauri::State<'_, AppState>, window: tauri::Window, folder_id: Option<i64>) -> Result<bool, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.export_txt"))
         .add_filter(t!("rfd.filter.txt"), &["txt"])
         .save_file().await
     else { return Ok(false) };
-    let content = { let c = state.db.lock().map_err(|e| e.to_string())?; db::export_txt(&c, folder_id, &t!("txt.note_label")).map_err(|e| e.to_string())? };
+    let content = {
+        let c = state.db.lock().map_err(|e| e.to_string())?;
+        match folder_id {
+            Some(id) => db::export_txt(&c, id, &t!("txt.note_label")),
+            None     => db::export_all_txt(&c, &t!("folder.bookmarks"), &t!("txt.note_label")),
+        }.map_err(|e| e.to_string())?
+    };
     std::fs::write(file.path(), content.as_bytes()).map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -2493,7 +2713,10 @@ fn place_main_window(app: &tauri::AppHandle) {
         let saved = window_state::saved_from_settings(&read_settings_raw());
         let (rect, maximized) = window_state::placement(saved, &all, &primary);
         if window_state::apply(h.0 as isize, rect, off) {
-            if maximized { window_state::show_maximized(h.0 as isize); } else { win.show().ok(); }
+            // show() нужен и развёрнутому: без него tao считает окно скрытым, и
+            // hide() («Свернуть в трей») ничего не делает.
+            if maximized { window_state::show_maximized(h.0 as isize); }
+            win.show().ok();
             remember_placement(h.0 as isize, app);
             return;
         }
@@ -2607,54 +2830,82 @@ fn backup_bad_config_file(name: &str) -> Result<std::path::PathBuf, String> {
     // Читаем БАЙТАМИ, не строкой: файл на то и испорчен, что мог оказаться
     // не-UTF-8, а копию человек должен получить в любом случае.
     let data = std::fs::read(&src).map_err(|e| e.to_string())?;
-    let (data, masked) = if name == "settings.json" {
-        match mask_token_bytes(&data) {
-            Some(m) => (m, true),
-            None    => (data, false),
-        }
-    } else {
-        (data, false)
-    };
+    let (data, masked) = if name == "settings.json" { mask_secrets(&data) } else { (data, false) };
     std::fs::write(&dst, &data).map_err(|e| e.to_string())?;
 
     logger::log(&format!(
         "испорченный {name} сохранён как {}{}",
         dst.display(),
         if name != "settings.json" { "" }
-        else if masked { " (токен расширения замаскирован)" }
+        else if masked { " (токен расширения и пароль прокси скрыты)" }
         else { " (токен расширения найти не удалось — копия как есть)" }
     ));
     Ok(dst)
 }
 
-/// Заменить значение `extensionToken` на `***`.
-///
-/// Файл `.bad` человек прикладывает к сообщению на форуме, а токен даёт доступ
-/// к локальному HTTP-серверу добавления закладок — в переписке ему не место.
-///
-/// Работаем по байтам и без разбора JSON: файл сюда попадает именно потому, что
-/// разобрать его не удалось. Ключ ASCII, поэтому находится и в сломанной
-/// кодировке. `None` — ключа или значения на месте нет; тогда копия уходит как
-/// есть, и это честнее, чем потерять её целиком.
-fn mask_token_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    const KEY: &[u8] = b"\"extensionToken\"";
-    let pos = data.windows(KEY.len()).position(|w| w == KEY)?;
+/// Копия испорченного settings.json без секретов. Файл `.bad` человек
+/// прикладывает к сообщению на форуме, а токен даёт доступ к добавлению ссылок
+/// и пароль прокси — к чужому прокси. Второе значение — нашёлся ли токен.
+fn mask_secrets(data: &[u8]) -> (Vec<u8>, bool) {
+    // UTF-16 («Юникод» в старом Блокноте): ключи в нём побайтно не найти.
+    let text = match encoding_rs::Encoding::for_bom(data) {
+        Some((enc, _)) if enc != encoding_rs::UTF_8 => enc.decode(data).0.into_owned().into_bytes(),
+        _ => data.to_vec(),
+    };
+    let (out, _) = mask_value_bytes(&text, b"proxyPass");
+    mask_value_bytes(&out, b"extensionToken")
+}
 
-    let mut i = pos + KEY.len();
-    while i < data.len() && (data[i] == b' ' || data[i] == b'\t' || data[i] == b':') {
-        i += 1;
-    }
-    if i >= data.len() || data[i] != b'"' {
-        return None;
-    }
-    let start = i + 1;
-    let end = start + data[start..].iter().position(|&b| b == b'"')?;
-
+/// Заменить значение ключа на `***` — работаем по байтам и без разбора JSON:
+/// файл сюда попадает именно потому, что разобрать его не удалось. Ключ ASCII,
+/// поэтому находится и в сломанной кодировке. Где кончается испорченное
+/// значение, не ясно — скрывается всё до конца строки. Ключа нет — копия как есть.
+fn mask_value_bytes(data: &[u8], key: &[u8]) -> (Vec<u8>, bool) {
+    let skip_ws = |mut i: usize| {
+        while data.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        i
+    };
     let mut out = Vec::with_capacity(data.len());
-    out.extend_from_slice(&data[..start]);
-    out.extend_from_slice(b"***");
-    out.extend_from_slice(&data[end..]);
-    Some(out)
+    let (mut done, mut found) = (0, false);
+    while let Some(pos) = data[done..].windows(key.len()).position(|w| w == key) {
+        let mut i = done + pos + key.len();
+        if data.get(i) == Some(&b'"') { i += 1; }
+        i = skip_ws(i);
+        if data.get(i) != Some(&b':') {
+            out.extend_from_slice(&data[done..i]);
+            done = i;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        let line_end = data[i..].iter().position(|b| matches!(b, b'\r' | b'\n')).map_or(data.len(), |n| i + n);
+        let (start, end) = if data.get(i) == Some(&b'"') {
+            // Кавычка закрывает значение, если дальше запятая, скобка или конец
+            // строки: в пароле, вписанном руками, она бывает не экранирована.
+            let (mut j, mut end) = (i + 1, line_end);
+            while j < line_end {
+                match data[j] {
+                    b'\\' => j += 1,
+                    b'"' => {
+                        let next = skip_ws(j + 1);
+                        if next >= line_end || matches!(data[next], b',' | b'}') { end = j; break; }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            (i + 1, end)
+        } else {
+            (i, line_end)
+        };
+        out.extend_from_slice(&data[done..start]);
+        if end > start {
+            out.extend_from_slice(b"***");
+            found = true;
+        }
+        done = end;
+    }
+    out.extend_from_slice(&data[done..]);
+    (out, found)
 }
 
 /// Обёртка для `load_or_init_token`: там имя файла известно заранее.
@@ -2700,12 +2951,16 @@ fn close_db(state: tauri::State<'_, AppState>) -> Result<(), String> {
 /// Return list of recently opened DB paths (filtered to existing files, max 10).
 #[tauri::command]
 fn get_recent_dbs() -> Vec<String> {
-    let Some(f) = recent_dbs_file() else { return Vec::new() };
-    std::fs::read_to_string(f)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty() && std::path::Path::new(l).exists())
-        .map(String::from)
+    let (Some(f), Some(dir)) = (recent_dbs_file(), program_dir()) else { return Vec::new() };
+    recent_dbs_list(&std::fs::read_to_string(f).unwrap_or_default(), &dir)
+}
+
+/// Полные пути баз из recent_dbs.txt; пропавшие файлы не показываются.
+fn recent_dbs_list(text: &str, exe_dir: &std::path::Path) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| resolve_portable(l, exe_dir))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -3104,7 +3359,8 @@ async fn pick_bookmarks_file(window: tauri::Window) -> Option<String> {
     rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.pick_bookmarks"))
-        .add_filter(t!("rfd.filter.bookmarks"), &["json", "sqlite"])
+        .add_filter(t!("rfd.filter.bookmarks"), &["json", "sqlite;Bookmarks"])   // rfd пишет «*.» + строка: выходит «*.sqlite;Bookmarks» — файл без расширения
+        .add_filter(t!("rfd.filter.all"), &["*"])
         .pick_file().await
         .map(|f| f.path().to_string_lossy().into_owned())
 }
@@ -3409,7 +3665,7 @@ async fn import_txt_file(
         .pick_file().await
     else { return Ok(None) };
     let path = file.path().to_path_buf();
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let content = read_text_file(&path)?;
 
     // Замок берём ПОСЛЕ диалога: MutexGuard через `.await` держать нельзя.
     let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -3439,7 +3695,7 @@ async fn import_txt_file(
 
 // ── Import commands ──────────────────────────────────────────────────────────
 
-/// `None` — окно закрыли без выбора; `Some(0)` — файл выбран, нового нет.
+/// `None` — окно закрыли без выбора.
 #[tauri::command]
 async fn import_html(state: tauri::State<'_, AppState>, window: tauri::Window, parent_id: Option<i64>) -> Result<Option<usize>, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
@@ -3448,9 +3704,9 @@ async fn import_html(state: tauri::State<'_, AppState>, window: tauri::Window, p
         .add_filter(t!("rfd.filter.html"), &["html", "htm"])
         .pick_file().await
     else { return Ok(None) };
-    let content = std::fs::read_to_string(file.path()).map_err(|e| e.to_string())?;
+    let content = read_text_file(file.path())?;
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::import_html(&conn, &content, parent_id).map(Some).map_err(|e| e.to_string())
+    import_html_text(&conn, &content, parent_id).map(Some)
 }
 
 /// `None` — окно закрыли без выбора; `Some(0)` — файл выбран, нового нет.
@@ -3521,6 +3777,9 @@ async fn execute_import_db(
         return Err(t!("import.same_db"));
     }
 
+    let favicons_of = |db: &std::path::Path| db.with_file_name("Data").join("favicons");
+    let (src_icons, own_icons) = (favicons_of(&src_path), favicons_of(&current_path));
+
     let nodes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<db::SrcNode>, String> {
         let src = Connection::open_with_flags(
             &src_path,
@@ -3529,10 +3788,35 @@ async fn execute_import_db(
         db::read_src_nodes(&src).map_err(|e| e.to_string())
     }).await.map_err(|e| e.to_string())??;
 
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let current_urls = db::collect_urls(&conn).map_err(|e| e.to_string())?;
-    db::execute_import_from_nodes(&conn, &nodes, dest_parent, &current_urls)
-        .map_err(|e| e.to_string())
+    let (count, icons) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let current_urls = db::collect_urls(&conn).map_err(|e| e.to_string())?;
+        let icons = db::new_favicons(&nodes, &current_urls);
+        let count = db::execute_import_from_nodes(&conn, &nodes, dest_parent, &current_urls)
+            .map_err(|e| e.to_string())?;
+        (count, icons)
+    };
+    tauri::async_runtime::spawn_blocking(move || copy_favicons(&src_icons, &own_icons, &icons))
+        .await.map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// Файлы значков из папки другой базы. Свой файл с тем же именем остаётся:
+/// значок общий на домен. Отказ копирования импорту не мешает — в журнал.
+fn copy_favicons(src: &std::path::Path, dst: &std::path::Path, names: &[String]) {
+    let wanted: Vec<&String> = names.iter()
+        .filter(|n| thumb_file_name_ok(n) && !dst.join(n).exists() && src.join(n).is_file())
+        .collect();
+    if wanted.is_empty() { return; }
+    if let Err(e) = std::fs::create_dir_all(dst) {
+        logger::log(&format!("импорт из базы: папка значков не создана: {e}"));
+        return;
+    }
+    for n in wanted {
+        if let Err(e) = std::fs::copy(src.join(n), dst.join(n)) {
+            logger::log(&format!("импорт из базы: значок {n} не скопирован: {e}"));
+        }
+    }
 }
 
 // ── Extension token ──────────────────────────────────────────────────────────
@@ -3753,13 +4037,15 @@ fn run_http_server(handle: tauri::AppHandle, token: String, port: u16) {
             .map(|m| m.clone())
             .unwrap_or_else(|_| "quick".to_string());
         if add_mode == "dialog" {
-            respond_json(req, 200, r#"{"status":"ok"}"#, cors);
+            // Свой код: ссылка ещё не сохранена, «Добавлено» расширению писать рано.
+            respond_json(req, 200, r#"{"status":"dialog"}"#, cors);
             handle.emit("extension-add-request", serde_json::json!({
                 "url":       url,
                 "title":     title,
                 "folder_id": v["folder_id"].as_i64()
             })).ok();
             if let Some(win) = handle.get_webview_window("main") {
+                win.show().ok();   // окно могло быть спрятано в трей
                 win.unminimize().ok();
                 win.set_focus().ok();
             }
@@ -4032,19 +4318,39 @@ fn main() {
             let token = load_or_init_token(&exe_dir);
             println!("[URL Album] extension token: {token}");
 
-            // Resume last session if the file still exists, else fall back to album.db.
-            let db_path = load_last_db()
-                .unwrap_or_else(|| exe_dir.join("album.db"));
+            // База прошлого запуска; её нет на месте — вопрос человеку. Выход
+            // отсюда last_db.txt не меняет: в следующий раз вопрос повторится.
+            let last_db = last_db_record();
+            let ask = &mut |p: &std::path::Path| {
+                logger::log(&format!("базы нет на месте: {}", p.display()));
+                ask_missing_db(p, &exe_dir)
+            };
+            let Some(db_path) = choose_startup_db(last_db.clone(), &exe_dir, ask) else {
+                std::process::exit(0);
+            };
 
             // Отказ здесь = окна не будет вообще. Раньше причина не сохранялась
             // нигде: повреждённая база, носитель только для чтения, файл занят —
             // всё выглядело как «программа не запускается».
-            let conn = open_startup_db(&db_path)
-                .map_err(|e| {
-                    logger::log(&e);
-                    Box::<dyn std::error::Error>::from(e)
-                })?;
+            // Окна программы ещё нет, поэтому сообщение — системное, и выход без
+            // паники. last_db.txt не переписан: он указывает на ту же базу.
+            let conn = match open_startup_db(&db_path) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    logger::log(&format!("не удалось открыть базу {}: {}", db_path.display(), e.log));
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("URL Album")
+                        .set_description(startup_error_text(&db_path, &e.ui))
+                        .show();
+                    std::process::exit(1);
+                }
+            };
             migrate_thumb_to_filename(&conn, &db_path.parent().unwrap_or(&db_path).join("Data"));
+
+            // Вместо пропавшей базы выбрана другая: прежняя остаётся в «Последних
+            // базах» — появится там, как только файл снова будет на месте.
+            if let Some(old) = last_db.filter(|p| *p != db_path) { save_recent_db(&old); }
 
             // Persist the resolved path so the next startup knows what was open.
             save_last_db(&db_path);
@@ -4213,7 +4519,6 @@ fn main() {
             find_bookmarks_in_folder,
             import_from_bookmarks_file,
             save_text_file,
-            clear_screenshots,
             clear_db,
             open_db,
             switch_db,
@@ -4641,4 +4946,428 @@ mod tests {
             assert!(!thumb_file_name_ok(bad), "пропущено: {bad:?}");
         }
     }
+
+    // ── Сохранность данных (2.3.6) ───────────────────────────────────────────
+
+    /// Своя папка теста с базой `name`: одна папка и одна ссылка.
+    fn data_test_db(tag: &str, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ua_data_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let conn = Connection::open(&path).unwrap();
+        init_new_db(&conn).unwrap();
+        db::insert_bookmark(&conn, None, "x", "https://example.com", None).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(conn);
+        (dir, path)
+    }
+
+    /// Копия поверх самой базы — отказ, база не меняется ни на байт. Путь
+    /// в другом регистре и через `..` — тот же файл.
+    #[test]
+    fn backup_onto_itself_refused() {
+        let (dir, path) = data_test_db("self", "album.db");
+        let conn = Connection::open(&path).unwrap();   // как в программе: база открыта
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for dest in [path.clone(), dir.join("ALBUM.DB"), dir.join("sub").join("..").join("album.db")] {
+            let res = copy_db_file(&path, &dest);
+            assert!(std::fs::read(&path).unwrap() == before, "база испорчена копией в {}", dest.display());
+            assert!(res.is_err(), "копия в себя должна быть отказом: {}", dest.display());
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Тот же файл под другим именем (жёсткая ссылка): сравнение путей его не
+    /// узнаёт, но база открыта — отказ до первого записанного байта.
+    #[test]
+    fn backup_onto_hard_link_refused() {
+        let (dir, path) = data_test_db("link", "album.db");
+        let link = dir.join("other.db");
+        std::fs::hard_link(&path, &link).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let res = copy_db_file(&path, &link);
+        assert!(std::fs::read(&path).unwrap() == before, "база испорчена копией в её вторую ссылку");
+        assert!(res.is_err());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Обычная копия — новая и поверх прежней — совпадает с базой.
+    /// Сторож на будущее: на коде до правки зелёный.
+    #[test]
+    fn backup_to_other_file_works() {
+        let (dir, path) = data_test_db("copy", "album.db");
+        let dest = dir.join("copy.db");
+        for _ in 0..2 {
+            copy_db_file(&path, &dest).unwrap();
+            assert!(std::fs::read(&dest).unwrap() == std::fs::read(&path).unwrap());
+            std::fs::write(&dest, vec![7u8; 500_000]).unwrap();   // прежняя копия длиннее базы
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_name_has_date() {
+        let p = std::path::Path::new(r"C:\dir\Мои ссылки.db");
+        assert_eq!(backup_file_name(p, "2026-12-28"), "Мои ссылки-2026-12-28.db");
+    }
+
+    /// Копия с рисунками в `Data` и внутрь неё — отказ; рядом — можно.
+    #[test]
+    fn backup_into_data_refused() {
+        let (dir, path) = data_test_db("indata", "album.db");
+        let data = dir.join("Data");
+        for d in ["Data/deep/er", "Data/favicons", "Database"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
+        for bad in [data.clone(), data.join("deep"), data.join("deep").join("er"), dir.join("data")] {
+            assert!(check_backup_dir(&path, &bad).is_err(), "пропущено: {}", bad.display());
+        }
+        assert!(check_backup_dir(&path, &dir).is_err(), "папка самой базы");
+        assert!(check_backup_dir(&path, &dir.join("Database")).is_ok(), "похожее имя — другая папка");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// База с рисунком 1.png; в той же `Data` — чужие файлы.
+    fn clear_test_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Connection) {
+        let (dir, path) = data_test_db(tag, "album.db");
+        let data = dir.join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        for f in ["1.png", "2.png", "foreign.png"] { std::fs::write(data.join(f), b"png").unwrap(); }
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE nodes SET thumb = '1.png' WHERE kind = 'bookmark'", []).unwrap();
+        // Удалённая в корзину тоже записана в этой базе.
+        let id = db::insert_bookmark(&conn, None, "t", "https://example.org", None).unwrap();
+        conn.execute("UPDATE nodes SET thumb = '2.png', deleted = 1 WHERE id = ?1", [id]).unwrap();
+        (dir, data, conn)
+    }
+
+    #[test]
+    fn clear_failure_keeps_thumbs() {
+        let (dir, data, conn) = clear_test_db("clearfail");
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER stop BEFORE DELETE ON nodes BEGIN SELECT RAISE(ABORT, 'занято'); END;"
+        ).unwrap();
+        assert!(clear_nodes_and_thumbs(&conn, &data).is_err());
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM nodes WHERE thumb IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "ссылки на месте");
+        assert!(data.join("1.png").exists() && data.join("2.png").exists(), "очистка не прошла — рисунки целы");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_removes_only_own_thumbs() {
+        let (dir, data, conn) = clear_test_db("clearown");
+        // Имя с путём из испорченной базы за пределы Data не выводит.
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+        let id = db::insert_bookmark(&conn, None, "p", "https://example.net", None).unwrap();
+        conn.execute("UPDATE nodes SET thumb = '../keep.txt' WHERE id = ?1", [id]).unwrap();
+        clear_nodes_and_thumbs(&conn, &data).unwrap();
+        assert!(!data.join("1.png").exists() && !data.join("2.png").exists(), "свои рисунки удалены");
+        assert!(data.join("foreign.png").exists(), "чужой рисунок не тронут");
+        assert!(dir.join("keep.txt").exists(), "файл вне Data не тронут");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Окно чистит базу одной командой и показывает отказ.
+    #[test]
+    fn clear_db_single_command_in_app_js() {
+        let js = include_str!("../../ui/app.js");
+        assert!(!js.contains("clear_screenshots"), "рисунки удаляет сама clear_db, после успеха");
+        assert!(js.contains("t('notice.clear_db_failed'"), "отказ очистки виден человеку");
+    }
+
+    /// Программу скопировали: запись о базе из папки программы ведёт в новую
+    /// папку, хотя старая на месте. Сценарий целиком: запись → копия → чтение.
+    #[test]
+    fn copied_program_opens_its_own_db() {
+        let (old, db_old) = data_test_db("prog_old", "album.db");
+        let (new, _) = data_test_db("prog_new", "album.db");
+        for rel in ["album.db", "базы/мои.db"] {
+            for d in [&old, &new] {
+                std::fs::create_dir_all(d.join("базы")).unwrap();
+                if !d.join(rel).exists() { std::fs::copy(&db_old, d.join(rel)).unwrap(); }
+            }
+            let saved = portable_path(&old.join(rel), &old);
+            assert_eq!(resolve_portable(&saved, &new).unwrap(), new.join(rel));
+            assert_eq!(resolve_portable(&saved, &old).unwrap(), old.join(rel));
+            // «Последние базы» — то же самое.
+            let recent = recent_dbs_updated("", &old.join(rel), &old);
+            assert_eq!(recent_dbs_list(&recent, &new), vec![new.join(rel).to_string_lossy().into_owned()]);
+        }
+        // Регистр пути (ярлык, командная строка) не мешает узнать свою папку.
+        let upper = std::path::PathBuf::from(old.to_string_lossy().to_uppercase());
+        let saved = portable_path(&db_old, &upper);
+        assert_eq!(resolve_portable(&saved, &new).unwrap(), new.join("album.db"));
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&new);
+    }
+
+    /// Полный путь — из прежних версий и для базы вне папки программы —
+    /// читается и пишется как есть. Сторож: на коде до правки зелёный.
+    #[test]
+    fn full_db_path_kept() {
+        let (prog, own) = data_test_db("prog_full", "album.db");
+        let (other, outside) = data_test_db("prog_full_outside", "мои.db");
+        assert_eq!(portable_path(&outside, &prog), outside.to_string_lossy());
+        for p in [&own, &outside] {
+            assert_eq!(resolve_portable(&format!("{}\r\n", p.display()), &prog).as_ref(), Some(p));
+        }
+        assert!(resolve_portable(" \n", &prog).is_none(), "пустой файл — базы нет");
+        let _ = std::fs::remove_dir_all(&prog);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Одна база — одна строка: прежняя запись с полным путём не двоится.
+    #[test]
+    fn recent_dbs_no_duplicate_of_old_entry() {
+        let (prog, own) = data_test_db("prog_recent", "album.db");
+        let (other, outside) = data_test_db("prog_recent_outside", "мои.db");
+        let old = format!("{}\n{}", outside.display(), own.display());
+        let list = recent_dbs_list(&recent_dbs_updated(&old, &own, &prog), &prog);
+        assert_eq!(list, vec![own.to_string_lossy().into_owned(), outside.to_string_lossy().into_owned()]);
+        let _ = std::fs::remove_dir_all(&prog);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Испорченная база при запуске — отказ, и ни база, ни её -wal не меняются.
+    #[test]
+    fn startup_damaged_db_untouched() {
+        let (dir, path) = data_test_db("damaged", "album.db");
+        let good = std::fs::read(&path).unwrap();
+        let mut broken_page = good.clone();   // заголовок цел, схема — нет
+        broken_page[100..4096].fill(0xAB);
+        for (what, bytes) in [("пустой файл", Vec::new()), ("нули", vec![0u8; 24576]),
+                              ("не база", b"hello, world ".repeat(500)), ("битая схема", broken_page),
+                              ("обрезана", good[..5000].to_vec())] {
+            let wal = dir.join("album.db-wal");
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::write(&wal, b"stale wal").unwrap();
+            let res = open_startup_db(&path).map(drop);
+            assert!(std::fs::read(&path).unwrap() == bytes, "{what}: файл базы изменён");
+            assert!(res.is_err(), "{what}: открылась как исправная");
+            assert_eq!(std::fs::read(&wal).ok().as_deref(), Some(&b"stale wal"[..]), "{what}: -wal изменён");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Сообщение об отказе запуска называет файл и причину; показывается до выхода.
+    #[test]
+    fn startup_error_names_file_and_reason() {
+        let text = startup_error_text(std::path::Path::new(r"D:\Базы\мои.db"), "причина-такая-то");
+        assert!(text.contains(r"D:\Базы\мои.db") && text.contains("причина-такая-то"), "{text:?}");
+    }
+
+    // ── Часть 2 (2.3.6) ──────────────────────────────────────────────────────
+
+    /// База из last_db.txt на месте — без вопросов; записи нет — album.db
+    /// рядом с программой. Сторож: на коде до правки зелёный.
+    #[test]
+    fn startup_db_found_no_question() {
+        let (dir, path) = data_test_db("choose_ok", "мои.db");
+        let mut ask = |p: &std::path::Path| -> MissingDb { panic!("лишний вопрос про {}", p.display()) };
+        assert_eq!(choose_startup_db(Some(path.clone()), &dir, &mut ask), Some(path));
+        assert_eq!(choose_startup_db(None, &dir, &mut ask), Some(dir.join("album.db")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Базы нет на месте: вопрос с её путём, и только ответ решает, что
+    /// открыть. «Повторить» спрашивает снова, пока файл не появится.
+    #[test]
+    fn startup_db_missing_asks() {
+        let (dir, own) = data_test_db("choose_missing", "album.db");
+        let gone = dir.join("флешка").join("мои.db");
+
+        let mut asked = Vec::new();
+        let got = choose_startup_db(Some(gone.clone()), &dir, &mut |p| { asked.push(p.to_path_buf()); MissingDb::Exit });
+        assert_eq!(asked, vec![gone.clone()], "один вопрос, с путём пропавшей базы");
+        assert_eq!(got, None, "выйти — ничего не открывать");
+
+        assert_eq!(choose_startup_db(Some(gone.clone()), &dir, &mut |_| MissingDb::Program), Some(own.clone()));
+        let other = dir.join("другая.db");
+        assert_eq!(choose_startup_db(Some(gone.clone()), &dir, &mut |_| MissingDb::Pick(other.clone())), Some(other));
+
+        let mut n = 0;
+        let got = choose_startup_db(Some(gone.clone()), &dir, &mut |p| {
+            n += 1;
+            if n == 3 {   // флешку вставили
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::copy(&own, p).unwrap();
+            }
+            MissingDb::Retry
+        });
+        assert_eq!((got, n), (Some(gone), 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Удаление папки той же командой, что и ссылки, уносит в корзину всё
+    /// содержимое; очистка корзины не оставляет в базе остатков.
+    #[test]
+    fn delete_node_on_folder_takes_contents() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        let a = db::insert_folder(&conn, None, "A").unwrap();
+        let b = db::insert_folder(&conn, Some(a), "B").unwrap();
+        let deep = db::insert_bookmark(&conn, Some(b), "x", "https://example.com", None).unwrap();
+        let stay = db::insert_bookmark(&conn, None, "y", "https://example.org", None).unwrap();
+        delete_node_in(&conn, a).unwrap();
+        let live: Vec<i64> = db::get_tree(&conn).unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(live, vec![stay], "живых потомков у удалённой папки не остаётся");
+        let trash = db::get_trash(&conn).unwrap();
+        let parent = |id: i64| trash.iter().find(|n| n.id == id).map(|n| n.parent);
+        assert_eq!((parent(a), parent(b), parent(deep)), (Some(None), Some(Some(a)), Some(Some(b))));
+        // Ссылка — как прежде.
+        delete_node_in(&conn, stay).unwrap();
+        assert!(db::get_tree(&conn).unwrap().is_empty());
+    }
+
+    /// Окна и расширения — сторожа по исходникам; живьём проверяется отдельно.
+    #[test]
+    fn clear_db_always_confirms() {
+        let js = include_str!("../../ui/app.js");
+        assert!(js.contains("showConfirm(t('confirm.clear_db')"), "вопрос не зависит от «Подтверждать удаление»");
+    }
+
+    #[test]
+    fn link_menu_hints_match_keys() {
+        let js = include_str!("../../ui/app.js");
+        let line = |key: &str| js.lines().find(|l| l.contains(&format!("t('{key}')"))).unwrap().to_string();
+        assert!(line("menu.links.edit").contains("shortcut: 'F4'"), "{}", line("menu.links.edit"));
+        assert!(!line("ctx.link.open_thumb").contains("F12"), "{}", line("ctx.link.open_thumb"));
+    }
+
+    /// Буквенные сочетания — через ctrlLetter (раскладка, Caps Lock), не по e.key.
+    #[test]
+    fn letter_shortcuts_ignore_layout() {
+        let js = include_str!("../../ui/app.js");
+        for c in ['f', 'n', 'N', 'c'] {
+            assert!(!js.contains(&format!("e.ctrlKey && e.key === '{c}'")), "сравнение по букве: {c}");
+            assert!(!js.contains(&format!("e.shiftKey && e.key === '{c}'")), "сравнение по букве: {c}");
+        }
+    }
+
+    /// Режим «диалог»: ответ расширению — свой код, popup.js его знает.
+    #[test]
+    fn extension_dialog_reply_known_to_popup() {
+        let popup = include_str!("../../extension/popup.js");
+        let main = include_str!("main.rs");
+        assert!(popup.contains("res.status === 'dialog'") && popup.contains("getMessage('st_dialog')"));
+        assert!(main.split("#[cfg(test)]\nmod tests").next().unwrap().contains(r#"{"status":"dialog"}"#));
+    }
+
+    /// Временная папка теста, своя на имя.
+    fn part3_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ua_part3_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn text_file_bom_and_foreign_encoding() {
+        let d = part3_dir("text");
+        let put = |name: &str, bytes: &[u8]| { let p = d.join(name); std::fs::write(&p, bytes).unwrap(); p };
+        let bom = put("bom.txt", "\u{feff}[Папка]\nA - https://a.example/\n".as_bytes());
+        assert_eq!(read_text_file(&bom).unwrap(), "[Папка]\nA - https://a.example/\n");
+        let (cp, _, _) = encoding_rs::WINDOWS_1251.encode("[Папка]");
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16).chain("[A]".encode_utf16()).flat_map(|u| u.to_le_bytes()).collect();
+        let want = |p: &std::path::Path| t!("import.not_utf8", path = p.display());
+        for (name, bytes) in [("cp1251.txt", cp.as_ref()), ("utf16.txt", &utf16[..]), ("utf16-nobom.txt", &utf16[2..])] {
+            let p = put(name, bytes);
+            assert_eq!(read_text_file(&p).unwrap_err(), want(&p), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn html_without_bookmarks_is_reported() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        assert_eq!(import_html_text(&conn, "<html><body>Просто страница</body></html>", None), Err(t!("import.html_empty")));
+        assert_eq!(import_html_text(&conn, "<DL><DT><A HREF=\"https://a.example/\">A</A></DL>", None), Ok(1));
+    }
+
+    #[test]
+    fn redirect_only_when_address_differs() {
+        let same = |a: &str, b: &str| assert_eq!(redirect_of(a, b, 200), None, "{a} → {b}");
+        same("https://a.example", "https://a.example/");
+        same("https://a.example/dir", "https://a.example/dir/");
+        same("https://a.example/dir/?q=1", "https://a.example/dir?q=1");
+        same("https://a.example/путь?q=слово", "https://a.example/%D0%BF%D1%83%D1%82%D1%8C?q=%D1%81%D0%BB%D0%BE%D0%B2%D0%BE");
+        same("https://a.example/%d0%bf", "https://a.example/%D0%BF");
+        same("https://пример.рф/", "https://xn--e1afmkfd.xn--p1ai/");
+        same("https://a.example/#глава", "https://a.example/");
+        same("https://A.example/x#a", "https://a.example/x#b");
+        for (a, b) in [("http://a.example/", "https://a.example/"), ("https://a.example/", "https://www.a.example/"),
+                       ("https://a.example/x", "https://a.example/y"), ("https://a.example/?q=1", "https://a.example/?q=2"),
+                       ("https://a.example/a%2Fb", "https://a.example/a/b")] {
+            assert_eq!(redirect_of(a, b, 200).as_deref(), Some(b));
+        }
+        assert_eq!(redirect_of("https://a.example/x", "https://a.example/404", 404), None, "ошибка, а не Redirect");
+        assert_eq!(redirect_of("https://a.example/x", "https://b.example/", 500), None);
+    }
+
+    #[test]
+    fn favicon_files_are_copied() {
+        let d = part3_dir("fav");
+        let (src, dst) = (d.join("src"), d.join("dst").join("favicons"));
+        std::fs::create_dir_all(&src).unwrap();
+        for (n, t) in [("a.png", "новый a"), ("b.ico", "новый b"), ("c.png", "лишний")] { std::fs::write(src.join(n), t).unwrap(); }
+        std::fs::write(d.join("secret.txt"), "x").unwrap();
+        let names: Vec<String> = ["a.png", "b.ico", "нет.png", "..\\secret.txt", "a.png"].map(String::from).to_vec();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("b.ico"), "свой b").unwrap();
+        copy_favicons(&src, &dst, &names);
+        let read = |n: &str| std::fs::read_to_string(dst.join(n)).ok();
+        assert_eq!(read("a.png").as_deref(), Some("новый a"));
+        assert_eq!(read("b.ico").as_deref(), Some("свой b"), "свой значок не перезаписывается");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2, "только нужные");
+        assert!(!d.join("dst").join("secret.txt").exists());
+        copy_favicons(&dst, &dst, &names);
+        assert_eq!(read("a.png").as_deref(), Some("новый a"), "общая папка Data: файл не портится");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bad_settings_copy_hides_proxy_password() {
+        let mask = |s: &str| { let (d, tok) = mask_secrets(s.as_bytes()); (String::from_utf8(d).unwrap(), tok) };
+        let (s, tok) = mask(r#"{ "proxyPass" : "па\"роль\\", "extensionToken":"abc", "proxyUser":"u", }"#);
+        assert_eq!((s.as_str(), tok), (r#"{ "proxyPass" : "***", "extensionToken":"***", "proxyUser":"u", }"#, true));
+        // Кавычка потерялась — скрывается всё до конца строки файла.
+        let (s, tok) = mask("{\n  \"proxyPass\": \"secret,\n  \"a\": 1\n}");
+        assert!(!s.contains("secret") && s.contains("\"a\": 1") && !tok, "{s}");
+        let (s, _) = mask("{ \"proxyPass\": secret\n}");
+        assert!(!s.contains("secret"), "значение без кавычек: {s}");
+        assert_eq!(mask(r#"{"proxyPass":"","x":1}"#).0, r#"{"proxyPass":"","x":1}"#);
+        assert_eq!(mask(r#"{"a":1}"#), (r#"{"a":1}"#.to_string(), false));
+        // Неэкранированная кавычка в пароле; одна строка; UTF-16.
+        let (s, tok) = mask(r#"{"proxyPass":"a"tail", "extensionToken":"abc"}"#);
+        assert_eq!((s.as_str(), tok), (r#"{"proxyPass":"***", "extensionToken":"***"}"#, true));
+        let utf16: Vec<u8> = "\u{feff}{\"proxyPass\":\"secret\"".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(String::from_utf8(mask_secrets(&utf16).0).unwrap(), "{\"proxyPass\":\"***\"");
+    }
+
+    /// Окна и меню — сторожа по исходникам; живьём проверяется отдельно.
+    #[test]
+    fn part3_ui_wiring() {
+        let js = include_str!("../../ui/app.js");
+        let main = include_str!("main.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        for cmd in ["export_folder_html", "export_folder_txt"] {
+            assert!(js.contains(&format!("invoke(\"{cmd}\", {{ folderId: null }})")), "{cmd}: вся коллекция");
+        }
+        assert!(!js.contains("joomfan.com"), "сайт программы — mucronix.com");
+        for url in ["https://mucronix.com/products/windows/url-album", "https://mucronix.com/docs/url-album",
+                    "https://github.com/mucronix/url-album-tauri/releases/latest"] {
+            assert!(js.contains(&format!("openWithBrowser('{url}', 'default')")), "{url}");
+        }
+        assert_eq!(js.matches("showNotice(t('rfd.import_html'), String(e))").count(), 2, "ошибка импорта HTML видна человеку");
+        assert!(main.contains(r#"&["json", "sqlite;Bookmarks"]"#), "Bookmarks — файл без расширения");
+    }
+
 }
