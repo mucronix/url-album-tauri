@@ -4032,7 +4032,9 @@ function handleMenuAction(action) {
     case 'clear-db':
       deleteConfirm(t('confirm.clear_db'), async () => {
         await flushNoteEdit();
-        await Promise.all([invoke('clear_db'), invoke('clear_screenshots')]).catch(console.error);
+        // Рисунки стирает сама clear_db, после успешной очистки.
+        try { await invoke('clear_db'); }
+        catch (e) { console.error(e); showNotice(t('notice.error'), t('notice.clear_db_failed', { e })); return; }
         // В очищенной базе Rust заводит «Новые ссылки» — дерево перечитать.
         allNodes = await invoke('get_tree').catch(e => { console.error(e); return []; });
         allFolders = allNodes.filter(n => n.kind === 'folder');

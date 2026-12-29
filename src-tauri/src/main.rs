@@ -1415,20 +1415,18 @@ fn sort_all_bookmarks(state: tauri::State<AppState>, by: String, desc: bool) -> 
 
 // ── Database management ───────────────────────────────────────────────────────
 
-#[tauri::command]
-fn clear_screenshots(state: tauri::State<AppState>) -> Result<usize, String> {
-    let db_dir = state.db_path.lock().map_err(|e| e.to_string())?
-        .parent().ok_or("no parent")?.to_path_buf();
-    let data_dir = db_dir.join("Data");
-    if !data_dir.exists() { return Ok(0); }
-    let mut deleted = 0usize;
-    for entry in std::fs::read_dir(&data_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.path().extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false) {
-            if std::fs::remove_file(entry.path()).is_ok() { deleted += 1; }
-        }
+/// Очистка базы вместе с её рисунками. Файлы — только после успешной очистки и
+/// только записанные в этой базе: `Data` бывает общей у нескольких баз.
+fn clear_nodes_and_thumbs(conn: &Connection, data_dir: &std::path::Path) -> Result<(), String> {
+    let thumbs: Vec<String> = conn
+        .prepare("SELECT DISTINCT thumb FROM nodes WHERE thumb IS NOT NULL")
+        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    clear_nodes(conn)?;
+    for name in thumbs.iter().filter(|n| thumb_file_name_ok(n)) {
+        let _ = std::fs::remove_file(data_dir.join(name));
     }
-    Ok(deleted)
+    Ok(())
 }
 
 /// Тело очистки базы, одной транзакцией; служебная «Новые ссылки» заводится
@@ -1456,7 +1454,12 @@ fn clear_nodes(conn: &Connection) -> Result<(), String> {
 #[tauri::command]
 fn clear_db(state: tauri::State<AppState>) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    clear_nodes(&conn)?;
+    // Захват `db` → `db_path`, как в switch_db. База остаётся занятой, пока
+    // стираются файлы: id после очистки идут с единицы, и снимок новой ссылки
+    // получил бы имя стираемого.
+    let data_dir = state.db_path.lock().map_err(|e| e.to_string())?
+        .parent().ok_or("no parent")?.join("Data");
+    clear_nodes_and_thumbs(&conn, &data_dir)?;
 
     // VACUUM сжимает файл, и только ПОСЛЕ COMMIT — внутри транзакции он не работает.
     if let Err(e) = conn.execute_batch("VACUUM") {
@@ -1509,19 +1512,41 @@ fn init_new_db(conn: &Connection) -> Result<(), String> {
     find_or_create_inbox_folder(conn).map(|_| ())
 }
 
+/// Читается ли существующий файл как база — до обычного открытия: оно пишет в
+/// файл (режим WAL, миграции), а пустой молча превратило бы в новую базу.
+/// Проход по `nodes` — тот же, что при каждом открытии делает `db::init`.
+fn check_db_readable(path: &std::path::Path) -> Result<(), i18n::Msg> {
+    use std::io::Read;
+    let plain = |e: String| i18n::Msg { ui: e.clone(), log: e };
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(16).read_to_end(&mut head))
+        .map_err(|e| plain(e.to_string()))?;
+    if head != b"SQLite format 3\0" { return Err(t_msg!("startup.not_a_db")); }
+
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| plain(e.to_string()))?;
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).map_err(|e| plain(e.to_string()));
+    if count("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nodes'")? > 0 {
+        count("SELECT COUNT(*) FROM nodes WHERE length(created) = 12")?;
+    }
+    Ok(())
+}
+
 /// База при старте программы. Файла не было (первый запуск) — новая база,
 /// с «Новые ссылки»; в существующую, даже пустую, ничего не добавляется.
-/// Ошибка — готовая строка для журнала.
-fn open_startup_db(path: &std::path::Path) -> Result<Connection, String> {
+/// Ошибка — причина для окна и журнала; испорченный файл не меняется.
+fn open_startup_db(path: &std::path::Path) -> Result<Connection, i18n::Msg> {
+    let plain = |e: String| i18n::Msg { ui: e.clone(), log: e };
     let is_new = !path.exists();
-    let conn = Connection::open(path)
-        .map_err(|e| format!("не удалось открыть базу {}: {e}", path.display()))?;   // i18n: не переводится — журнал (окна ещё нет)
+    if !is_new { check_db_readable(path)?; }
+    let conn = Connection::open(path).map_err(|e| plain(e.to_string()))?;
     if is_new {
         init_new_db(&conn)
     } else {
         db::init(&conn).map_err(|e| e.to_string())
     }
-    .map_err(|e| format!("не удалось подготовить базу {}: {e}", path.display()))?;   // i18n: не переводится — журнал (окна ещё нет)
+    .map_err(plain)?;
     Ok(conn)
 }
 
@@ -1555,15 +1580,54 @@ async fn create_new_db(state: tauri::State<'_, AppState>, _window: tauri::Window
     Ok(true)
 }
 
+/// Текст окна, когда база при запуске не открылась.
+fn startup_error_text(path: &std::path::Path, reason: &str) -> String {
+    t!("startup.db_failed", path = path.display(), reason)
+}
+
 // ── Last-used DB persistence (portable: last_db.txt next to exe) ─────────────
 
+/// Папка программы.
+fn program_dir() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// Путь к базе для записи в файл рядом с exe: база в папке программы — путь
+/// от этой папки (скопированная программа откроет свою базу, а не ту, что
+/// осталась в старой папке), остальные — полный.
+fn portable_path(path: &std::path::Path, exe_dir: &std::path::Path) -> String {
+    let inside = |p: &std::path::Path, dir: &std::path::Path| p.strip_prefix(dir).ok().map(|r| r.to_path_buf());
+    inside(path, exe_dir)
+        .or_else(|| inside(&canonical(path), &canonical(exe_dir)))
+        .unwrap_or_else(|| path.to_path_buf())
+        .to_string_lossy().into_owned()
+}
+
+/// Обратно к `portable_path`. Полный путь (прежние версии) — как есть.
+fn resolve_portable(text: &str, exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(exe_dir.join(text)) }
+}
+
+/// Содержимое recent_dbs.txt после открытия `path`: она первая, без повторов.
+fn recent_dbs_updated(existing: &str, path: &std::path::Path, exe_dir: &std::path::Path) -> String {
+    let first = portable_path(path, exe_dir);
+    let mut entries = vec![first];
+    for old in existing.lines().filter_map(|l| resolve_portable(l, exe_dir)) {
+        let old = portable_path(&old, exe_dir);
+        if !entries.contains(&old) { entries.push(old); }
+    }
+    entries.truncate(10);
+    entries.join("\n")
+}
+
 fn last_db_file() -> Option<std::path::PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("last_db.txt"))
+    Some(program_dir()?.join("last_db.txt"))
 }
 
 fn save_last_db(path: &std::path::Path) {
-    if let Some(f) = last_db_file() {
-        if let Err(e) = std::fs::write(f, path.to_string_lossy().as_bytes()) {
+    if let (Some(f), Some(dir)) = (last_db_file(), program_dir()) {
+        if let Err(e) = std::fs::write(f, portable_path(path, &dir)) {
             logger::log(&format!("не удалось записать last_db.txt: {e}"));
         }
     }
@@ -1571,23 +1635,17 @@ fn save_last_db(path: &std::path::Path) {
 
 fn load_last_db() -> Option<std::path::PathBuf> {
     let content = std::fs::read_to_string(last_db_file()?).ok()?;
-    let p = std::path::PathBuf::from(content.trim());
-    if p.exists() { Some(p) } else { None }
+    resolve_portable(&content, &program_dir()?).filter(|p| p.exists())
 }
 
 fn recent_dbs_file() -> Option<std::path::PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("recent_dbs.txt"))
+    Some(program_dir()?.join("recent_dbs.txt"))
 }
 
 fn save_recent_db(path: &std::path::Path) {
-    let Some(f) = recent_dbs_file() else { return };
-    let path_str = path.to_string_lossy().into_owned();
+    let (Some(f), Some(dir)) = (recent_dbs_file(), program_dir()) else { return };
     let existing = std::fs::read_to_string(&f).unwrap_or_default();
-    let entries: Vec<String> = std::iter::once(path_str.clone())
-        .chain(existing.lines().filter(|l| !l.trim().is_empty() && *l != path_str).map(String::from))
-        .take(10)
-        .collect();
-    if let Err(e) = std::fs::write(f, entries.join("\n")) {
+    if let Err(e) = std::fs::write(f, recent_dbs_updated(&existing, path, &dir)) {
         logger::log(&format!("не удалось записать recent_dbs.txt: {e}"));
     }
 }
@@ -1646,27 +1704,65 @@ fn backup_result(path: &std::path::Path, wal_warn: Option<String>) -> String {
     s
 }
 
+/// Имя копии по умолчанию — с датой: имя самой базы вело бы в неё же.
+fn backup_file_name(db: &std::path::Path, date: &str) -> String {
+    format!("{}-{date}.db", db.file_stem().unwrap_or_default().to_string_lossy())
+}
+
+/// Настоящий путь: регистр, `..`, ссылки. Нет файла или диск этого не
+/// умеет — путь как есть.
+fn canonical(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Копия файла базы. `fs::copy` файла в себя отвечает «успешно» и заполняет
+/// его нулями, поэтому сначала проверка, потом запись.
+fn copy_db_file(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let target = canonical(dest);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut own = src.as_os_str().to_owned();
+        own.push(suffix);
+        if target == canonical(std::path::Path::new(&own)) {
+            return Err(t!("backup.same_file"));
+        }
+    }
+    // Та же база под другим именем (жёсткая ссылка, сетевой путь к своей
+    // папке) по пути не узнаётся. Но она у нас открыта — монопольно такой
+    // файл не открыть, и до записи дело не дойдёт.
+    if dest.exists() {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).share_mode(0).open(dest).map_err(|e| e.to_string())?;
+    }
+    std::fs::copy(src, dest).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Годится ли папка для копии с рисунками: не папка базы (копия легла бы на
+/// саму базу) и не `Data` (копия копировала бы сама себя без конца).
+fn check_backup_dir(db: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let db_dir = db.parent().ok_or("no parent")?;
+    let dest = canonical(dest);
+    if dest == canonical(db_dir) { return Err(t!("backup.same_dir")); }
+    if dest.starts_with(canonical(&db_dir.join("Data"))) { return Err(t!("backup.inside_data")); }
+    Ok(())
+}
+
 /// `None` — окно закрыли без выбора.
 #[tauri::command]
 async fn backup_db(state: tauri::State<'_, AppState>, window: tauri::Window) -> Result<Option<String>, String> {
-    let (src, src_dir, src_name) = {
-        let p = state.db_path.lock().map_err(|e| e.to_string())?.clone();
-        let dir = p.parent().ok_or("no parent")?.to_path_buf();
-        let name = p.file_name().ok_or("no filename")?.to_string_lossy().into_owned();
-        (p, dir, name)
-    };
+    let src = state.db_path.lock().map_err(|e| e.to_string())?.clone();
+    let src_dir = src.parent().ok_or("no parent")?.to_path_buf();
     let Some(file) = rfd::AsyncFileDialog::new()
         .set_parent(&window)
         .set_title(t!("rfd.backup"))
         .add_filter(t!("rfd.filter.db"), &["db"])
-        .set_file_name(&src_name)
+        .set_file_name(backup_file_name(&src, &logger::local_date()))
         .set_directory(&src_dir)
         .save_file().await
     else { return Ok(None) };
 
     // Диалог уже закрыт — дальше ни одного .await, guard внутри хелпера безопасен.
     let wal_warn = checkpoint_before_copy(&state);
-    std::fs::copy(&src, file.path()).map_err(|e| e.to_string())?;
+    copy_db_file(&src, file.path())?;
     Ok(Some(backup_result(file.path(), wal_warn)))
 }
 
@@ -1702,17 +1798,12 @@ async fn backup_db_with_data(state: tauri::State<'_, AppState>, window: tauri::W
     else { return Ok(None) };
     let dest = dest_folder.path().to_path_buf();
 
-    // Bug 2 fix: prevent dest == db_dir which would overwrite the source DB
-    let canon_dest = std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
-    let canon_src  = std::fs::canonicalize(&db_dir).unwrap_or_else(|_| db_dir.clone());
-    if canon_dest == canon_src {
-        return Err(t!("backup.same_dir"));
-    }
+    check_backup_dir(&db_src, &dest)?;
 
     // Copy the DB file itself
     // Диалог уже закрыт — дальше ни одного .await, guard внутри хелпера безопасен.
     let wal_warn = checkpoint_before_copy(&state);
-    std::fs::copy(&db_src, dest.join(&db_name)).map_err(|e| e.to_string())?;
+    copy_db_file(&db_src, &dest.join(&db_name))?;
 
     // Bug 1 fix: recursively copy Data/ so favicons/ subdirectory is included
     let data_src = db_dir.join("Data");
@@ -2700,12 +2791,16 @@ fn close_db(state: tauri::State<'_, AppState>) -> Result<(), String> {
 /// Return list of recently opened DB paths (filtered to existing files, max 10).
 #[tauri::command]
 fn get_recent_dbs() -> Vec<String> {
-    let Some(f) = recent_dbs_file() else { return Vec::new() };
-    std::fs::read_to_string(f)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty() && std::path::Path::new(l).exists())
-        .map(String::from)
+    let (Some(f), Some(dir)) = (recent_dbs_file(), program_dir()) else { return Vec::new() };
+    recent_dbs_list(&std::fs::read_to_string(f).unwrap_or_default(), &dir)
+}
+
+/// Полные пути баз из recent_dbs.txt; пропавшие файлы не показываются.
+fn recent_dbs_list(text: &str, exe_dir: &std::path::Path) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| resolve_portable(l, exe_dir))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -4039,11 +4134,20 @@ fn main() {
             // Отказ здесь = окна не будет вообще. Раньше причина не сохранялась
             // нигде: повреждённая база, носитель только для чтения, файл занят —
             // всё выглядело как «программа не запускается».
-            let conn = open_startup_db(&db_path)
-                .map_err(|e| {
-                    logger::log(&e);
-                    Box::<dyn std::error::Error>::from(e)
-                })?;
+            // Окна программы ещё нет, поэтому сообщение — системное, и выход без
+            // паники. last_db.txt не переписан: он указывает на ту же базу.
+            let conn = match open_startup_db(&db_path) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    logger::log(&format!("не удалось открыть базу {}: {}", db_path.display(), e.log));
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("URL Album")
+                        .set_description(startup_error_text(&db_path, &e.ui))
+                        .show();
+                    std::process::exit(1);
+                }
+            };
             migrate_thumb_to_filename(&conn, &db_path.parent().unwrap_or(&db_path).join("Data"));
 
             // Persist the resolved path so the next startup knows what was open.
@@ -4213,7 +4317,6 @@ fn main() {
             find_bookmarks_in_folder,
             import_from_bookmarks_file,
             save_text_file,
-            clear_screenshots,
             clear_db,
             open_db,
             switch_db,
@@ -4640,5 +4743,222 @@ mod tests {
                     "C:1.png", "C:\\x.png", "1.png:stream"] {
             assert!(!thumb_file_name_ok(bad), "пропущено: {bad:?}");
         }
+    }
+
+    // ── Сохранность данных (2.3.6) ───────────────────────────────────────────
+
+    /// Своя папка теста с базой `name`: одна папка и одна ссылка.
+    fn data_test_db(tag: &str, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ua_data_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let conn = Connection::open(&path).unwrap();
+        init_new_db(&conn).unwrap();
+        db::insert_bookmark(&conn, None, "x", "https://example.com", None).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(conn);
+        (dir, path)
+    }
+
+    /// Копия поверх самой базы — отказ, база не меняется ни на байт. Путь
+    /// в другом регистре и через `..` — тот же файл.
+    #[test]
+    fn backup_onto_itself_refused() {
+        let (dir, path) = data_test_db("self", "album.db");
+        let conn = Connection::open(&path).unwrap();   // как в программе: база открыта
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for dest in [path.clone(), dir.join("ALBUM.DB"), dir.join("sub").join("..").join("album.db")] {
+            let res = copy_db_file(&path, &dest);
+            assert!(std::fs::read(&path).unwrap() == before, "база испорчена копией в {}", dest.display());
+            assert!(res.is_err(), "копия в себя должна быть отказом: {}", dest.display());
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Тот же файл под другим именем (жёсткая ссылка): сравнение путей его не
+    /// узнаёт, но база открыта — отказ до первого записанного байта.
+    #[test]
+    fn backup_onto_hard_link_refused() {
+        let (dir, path) = data_test_db("link", "album.db");
+        let link = dir.join("other.db");
+        std::fs::hard_link(&path, &link).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let res = copy_db_file(&path, &link);
+        assert!(std::fs::read(&path).unwrap() == before, "база испорчена копией в её вторую ссылку");
+        assert!(res.is_err());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Обычная копия — новая и поверх прежней — совпадает с базой.
+    /// Сторож на будущее: на коде до правки зелёный.
+    #[test]
+    fn backup_to_other_file_works() {
+        let (dir, path) = data_test_db("copy", "album.db");
+        let dest = dir.join("copy.db");
+        for _ in 0..2 {
+            copy_db_file(&path, &dest).unwrap();
+            assert!(std::fs::read(&dest).unwrap() == std::fs::read(&path).unwrap());
+            std::fs::write(&dest, vec![7u8; 500_000]).unwrap();   // прежняя копия длиннее базы
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_name_has_date() {
+        let p = std::path::Path::new(r"C:\dir\Мои ссылки.db");
+        assert_eq!(backup_file_name(p, "2026-12-28"), "Мои ссылки-2026-12-28.db");
+    }
+
+    /// Копия с рисунками в `Data` и внутрь неё — отказ; рядом — можно.
+    #[test]
+    fn backup_into_data_refused() {
+        let (dir, path) = data_test_db("indata", "album.db");
+        let data = dir.join("Data");
+        for d in ["Data/deep/er", "Data/favicons", "Database"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
+        for bad in [data.clone(), data.join("deep"), data.join("deep").join("er"), dir.join("data")] {
+            assert!(check_backup_dir(&path, &bad).is_err(), "пропущено: {}", bad.display());
+        }
+        assert!(check_backup_dir(&path, &dir).is_err(), "папка самой базы");
+        assert!(check_backup_dir(&path, &dir.join("Database")).is_ok(), "похожее имя — другая папка");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// База с рисунком 1.png; в той же `Data` — чужие файлы.
+    fn clear_test_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Connection) {
+        let (dir, path) = data_test_db(tag, "album.db");
+        let data = dir.join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        for f in ["1.png", "2.png", "foreign.png"] { std::fs::write(data.join(f), b"png").unwrap(); }
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE nodes SET thumb = '1.png' WHERE kind = 'bookmark'", []).unwrap();
+        // Удалённая в корзину тоже записана в этой базе.
+        let id = db::insert_bookmark(&conn, None, "t", "https://example.org", None).unwrap();
+        conn.execute("UPDATE nodes SET thumb = '2.png', deleted = 1 WHERE id = ?1", [id]).unwrap();
+        (dir, data, conn)
+    }
+
+    #[test]
+    fn clear_failure_keeps_thumbs() {
+        let (dir, data, conn) = clear_test_db("clearfail");
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER stop BEFORE DELETE ON nodes BEGIN SELECT RAISE(ABORT, 'занято'); END;"
+        ).unwrap();
+        assert!(clear_nodes_and_thumbs(&conn, &data).is_err());
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM nodes WHERE thumb IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "ссылки на месте");
+        assert!(data.join("1.png").exists() && data.join("2.png").exists(), "очистка не прошла — рисунки целы");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_removes_only_own_thumbs() {
+        let (dir, data, conn) = clear_test_db("clearown");
+        // Имя с путём из испорченной базы за пределы Data не выводит.
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+        let id = db::insert_bookmark(&conn, None, "p", "https://example.net", None).unwrap();
+        conn.execute("UPDATE nodes SET thumb = '../keep.txt' WHERE id = ?1", [id]).unwrap();
+        clear_nodes_and_thumbs(&conn, &data).unwrap();
+        assert!(!data.join("1.png").exists() && !data.join("2.png").exists(), "свои рисунки удалены");
+        assert!(data.join("foreign.png").exists(), "чужой рисунок не тронут");
+        assert!(dir.join("keep.txt").exists(), "файл вне Data не тронут");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Окно чистит базу одной командой и показывает отказ.
+    #[test]
+    fn clear_db_single_command_in_app_js() {
+        let js = include_str!("../../ui/app.js");
+        assert!(!js.contains("clear_screenshots"), "рисунки удаляет сама clear_db, после успеха");
+        assert!(js.contains("t('notice.clear_db_failed'"), "отказ очистки виден человеку");
+    }
+
+    /// Программу скопировали: запись о базе из папки программы ведёт в новую
+    /// папку, хотя старая на месте. Сценарий целиком: запись → копия → чтение.
+    #[test]
+    fn copied_program_opens_its_own_db() {
+        let (old, db_old) = data_test_db("prog_old", "album.db");
+        let (new, _) = data_test_db("prog_new", "album.db");
+        for rel in ["album.db", "базы/мои.db"] {
+            for d in [&old, &new] {
+                std::fs::create_dir_all(d.join("базы")).unwrap();
+                if !d.join(rel).exists() { std::fs::copy(&db_old, d.join(rel)).unwrap(); }
+            }
+            let saved = portable_path(&old.join(rel), &old);
+            assert_eq!(resolve_portable(&saved, &new).unwrap(), new.join(rel));
+            assert_eq!(resolve_portable(&saved, &old).unwrap(), old.join(rel));
+            // «Последние базы» — то же самое.
+            let recent = recent_dbs_updated("", &old.join(rel), &old);
+            assert_eq!(recent_dbs_list(&recent, &new), vec![new.join(rel).to_string_lossy().into_owned()]);
+        }
+        // Регистр пути (ярлык, командная строка) не мешает узнать свою папку.
+        let upper = std::path::PathBuf::from(old.to_string_lossy().to_uppercase());
+        let saved = portable_path(&db_old, &upper);
+        assert_eq!(resolve_portable(&saved, &new).unwrap(), new.join("album.db"));
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&new);
+    }
+
+    /// Полный путь — из прежних версий и для базы вне папки программы —
+    /// читается и пишется как есть. Сторож: на коде до правки зелёный.
+    #[test]
+    fn full_db_path_kept() {
+        let (prog, own) = data_test_db("prog_full", "album.db");
+        let (other, outside) = data_test_db("prog_full_outside", "мои.db");
+        assert_eq!(portable_path(&outside, &prog), outside.to_string_lossy());
+        for p in [&own, &outside] {
+            assert_eq!(resolve_portable(&format!("{}\r\n", p.display()), &prog).as_ref(), Some(p));
+        }
+        assert!(resolve_portable(" \n", &prog).is_none(), "пустой файл — базы нет");
+        let _ = std::fs::remove_dir_all(&prog);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Одна база — одна строка: прежняя запись с полным путём не двоится.
+    #[test]
+    fn recent_dbs_no_duplicate_of_old_entry() {
+        let (prog, own) = data_test_db("prog_recent", "album.db");
+        let (other, outside) = data_test_db("prog_recent_outside", "мои.db");
+        let old = format!("{}\n{}", outside.display(), own.display());
+        let list = recent_dbs_list(&recent_dbs_updated(&old, &own, &prog), &prog);
+        assert_eq!(list, vec![own.to_string_lossy().into_owned(), outside.to_string_lossy().into_owned()]);
+        let _ = std::fs::remove_dir_all(&prog);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Испорченная база при запуске — отказ, и ни база, ни её -wal не меняются.
+    #[test]
+    fn startup_damaged_db_untouched() {
+        let (dir, path) = data_test_db("damaged", "album.db");
+        let good = std::fs::read(&path).unwrap();
+        let mut broken_page = good.clone();   // заголовок цел, схема — нет
+        broken_page[100..4096].fill(0xAB);
+        for (what, bytes) in [("пустой файл", Vec::new()), ("нули", vec![0u8; 24576]),
+                              ("не база", b"hello, world ".repeat(500)), ("битая схема", broken_page),
+                              ("обрезана", good[..5000].to_vec())] {
+            let wal = dir.join("album.db-wal");
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::write(&wal, b"stale wal").unwrap();
+            let res = open_startup_db(&path).map(drop);
+            assert!(std::fs::read(&path).unwrap() == bytes, "{what}: файл базы изменён");
+            assert!(res.is_err(), "{what}: открылась как исправная");
+            assert_eq!(std::fs::read(&wal).ok().as_deref(), Some(&b"stale wal"[..]), "{what}: -wal изменён");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Сообщение об отказе запуска называет файл и причину; показывается до выхода.
+    #[test]
+    fn startup_error_names_file_and_reason() {
+        let text = startup_error_text(std::path::Path::new(r"D:\Базы\мои.db"), "причина-такая-то");
+        assert!(text.contains(r"D:\Базы\мои.db") && text.contains("причина-такая-то"), "{text:?}");
     }
 }
